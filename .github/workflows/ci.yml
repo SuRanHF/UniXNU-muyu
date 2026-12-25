@@ -7,20 +7,6 @@ name: validate
 # the kernel build's order.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'board.toml'
-      - 'feeds.toml'
-      - 'unixnu.lock'
-      - 'configs/**'
-      - 'drivers/**'
-      - 'kits/**'
-      - 'package/**'
-      - 'patches/**'
-      - 'scripts/**'
-      - 'docs/MACOS-BUILD.md'
-      - '.github/workflows/**'
   workflow_dispatch:
 
 concurrency:
