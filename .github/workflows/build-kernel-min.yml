@@ -161,13 +161,30 @@ jobs:
         run: |
           set -x
           for attempt in 1 2 3; do
-            if brew install cmake ninja unifdef llvm mtools dtc; then break; fi
+            if brew install cmake ninja unifdef llvm mtools dtc gpatch; then break; fi
             echo "::warning::brew install attempt $attempt failed; refreshing and retrying"
             brew update --quiet || true
             sleep $((attempt * 10))
           done
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gpatch)/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Ath12kWifi locked Linux/FreeBSD/supplicant sources
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-uke/drivers/Ath12kWifi/deps
+          key: ath12k-deps-v1-${{ hashFiles('UniXNU-uke/drivers/Ath12kWifi/tools/source-lock.json') }}
+
+      - name: Fetch and preflight Ath12kWifi and QcaBluetooth locked sources
+        run: |
+          set -x
+          patch --version | head -2
+          python3 UniXNU-uke/drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 UniXNU-uke/drivers/Ath12kWifi/tools/prepare-ath11k.py
+          bash UniXNU-uke/drivers/Ath12kWifi/tools/prepare.sh
+          python3 UniXNU-uke/drivers/Ath12kWifi/tools/stage-wcn6750-qmi.py
+          python3 UniXNU-uke/drivers/QcaBluetooth/tools/prepare-linux.py
 
       - name: Verify the tools unixnu checks for
         run: |
@@ -465,9 +482,20 @@ jobs:
         working-directory: UniXNU
         run: |
           set -x
+          # Phase-2 is a zero-UFS-write / no-data-seed first-console payload (native-ufs-root=0),
+          # while the compiled kernel itself retains CONFIG_XNU_OWNER_DATA_MOUNT=y for Phase 3.
+          # payload.py check_data_input() requires --data-ramdisk whenever .config sets
+          # CONFIG_XNU_OWNER_DATA_MOUNT=y, so temporarily relax .config only for Phase-2 packing.
+          cp "$UKE_OUT_DIR/.config" "$UKE_OUT_DIR/.config.bak"
+          trap 'mv -f "$UKE_OUT_DIR/.config.bak" "$UKE_OUT_DIR/.config" 2>/dev/null || true' EXIT
+          sed -i '' 's/^CONFIG_XNU_OWNER_DATA_MOUNT=y/# CONFIG_XNU_OWNER_DATA_MOUNT is not set/' "$UKE_OUT_DIR/.config"
           ./unixnu build payload -D ../UniXNU-uke --unique-chip-id 0000000012345678
           ls -lh "$UKE_OUT_DIR/payload/"
-          ls -lh "$UKE_OUT_DIR/payload/stage/EFI/UniXNU/Payloads/" || true
+          mkdir -p "$UKE_OUT_DIR/payload/extracted"
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/unixnu.toml "$UKE_OUT_DIR/payload/extracted/"
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.adt "$UKE_OUT_DIR/payload/extracted/"
+          MTOOLS_SKIP_CHECK=1 mdir -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/
+          cat "$UKE_OUT_DIR/payload/extracted/unixnu.toml"
 
       - name: Report the pairing numbers (on success)
         if: success()
@@ -566,13 +594,13 @@ jobs:
             mkdir -p artifacts/payload
             cp "$OUT/payload/payload.img" artifacts/payload/ 2>/dev/null || true
             cp "$OUT/payload/payload.json" artifacts/payload/ 2>/dev/null || true
-            cp "$OUT/payload/stage/EFI/UniXNU/unixnu.toml" artifacts/payload/ 2>/dev/null || true
-            cp "$OUT/payload/stage/EFI/UniXNU/Payloads/"* artifacts/payload/ 2>/dev/null || true
+            cp "$OUT/payload/extracted/"* artifacts/payload/ 2>/dev/null || true
             ls -lh artifacts/payload/
           fi
           if [ -n "$OUT" ] && [ -f "$OUT/kernel/kernel.macho" ]; then
-            # Keep compact payload.img + kernel.macho.lzma + metadata (avoid uploading redundant 125 MiB raw kernel if lzma exists)
-            if [ ! -f artifacts/payload/kernel.macho.lzma ]; then
+            # Keep compact payload.img (already contains kernel.macho.lzma + ADT + vroot + unixnu.toml);
+            # only upload raw kernel.macho if payload.img was not produced.
+            if [ ! -f artifacts/payload/payload.img ]; then
               cp "$OUT/kernel/kernel.macho" artifacts/
             fi
             cp "$OUT/kernel/kernel.json" artifacts/ 2>/dev/null || true
