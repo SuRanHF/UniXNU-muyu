@@ -22,13 +22,17 @@ on:
         description: "Local NAME:PASSWORD for --skip-setup --auto-login (empty to disable)"
         required: false
         default: "muyu:1234"
+      runner:
+        description: "macOS runner (macos-26-intel avoids arm64 queue; macos-26 also supported)"
+        required: false
+        default: "macos-26-intel"
 
 permissions:
   contents: read
 
 jobs:
   data-seed:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
 
     steps:
@@ -69,10 +73,11 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          ./unixnu ipsw fetch StaticTrustCache "Cryptex1,SystemTrustCache" "Cryptex1,AppTrustCache" -D ../UniXNU-uke
+          ./unixnu fetch sm7675 -D ../UniXNU-uke
+          ./unixnu ipsw fetch StaticTrustCache "Cryptex1,SystemTrustCache" "Cryptex1,AppTrustCache" -D ../UniXNU-uke | tee /tmp/tc-members.txt
           ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
 
-      - name: Build the macOS Data seed (skip-setup + auto-login) and trustcache bundle
+      - name: Build the macOS Data seed (skip-setup + auto-login) and trustcache modules
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -89,6 +94,24 @@ jobs:
           # Sync official UniXNU/UniXNU scripts/seed-data-grow.py (adds wait_for_container 30s retry on macos-26).
           curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
           mkdir -p build/macos-data-seed
+          # Unwrap the 3 macOS 27.3 IM4P trustcaches into raw v2 trustcache modules for owner-trust.bundle assembly
+          PYTHONPATH=scripts python3 - <<'PY'
+          import hashlib, pathlib, struct
+          from unixnu.ipsw import im4p_payload
+          lines = [l.strip() for l in pathlib.Path('/tmp/tc-members.txt').read_text().splitlines() if l.strip()]
+          paths = [pathlib.Path(l) for l in lines if pathlib.Path(l).is_file()]
+          assert len(paths) == 3, f'Expected 3 trustcache paths, got {paths}'
+          names = ['static-trustcache.bin', 'system-trustcache.bin', 'app-trustcache.bin']
+          out_dir = pathlib.Path('build/macos-data-seed')
+          for src, dst_name in zip(paths, names):
+              raw = src.read_bytes()
+              mod = im4p_payload(raw) if b'IM4P' in raw[:32] else raw
+              ver = struct.unpack_from('<I', mod, 0)[0]
+              entries = struct.unpack_from('<I', mod, 20)[0]
+              assert ver == 2 and len(mod) == 24 + entries * 24, f'Invalid v2 trustcache {src}: ver={ver} len={len(mod)} entries={entries}'
+              (out_dir / dst_name).write_bytes(mod)
+              print(f'Extracted {dst_name}: {len(mod)} B ({entries} entries) sha256={hashlib.sha256(mod).hexdigest()[:16]}...')
+          PY
           EXTRA_ARGS=()
           USER_SPEC="${{ inputs.auto_login_user }}"
           if [ -n "$USER_SPEC" ]; then
@@ -98,15 +121,18 @@ jobs:
             --gib "${{ inputs.data_gib || '64' }}" \
             --volume-uuid "${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}" \
             "${EXTRA_ARGS[@]}"
-          ls -lh build/macos-data-seed/data.dbr
+          ls -lh build/macos-data-seed/
           shasum -a 256 build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
 
-      - name: Upload the macOS Data seed
+      - name: Upload the macOS Data seed and trustcaches
         uses: actions/upload-artifact@v4
         with:
           name: muyu-macos27-data-seed
           path: |
             UniXNU/build/macos-data-seed/data.dbr
             UniXNU/build/macos-data-seed/data.dbr.sha256
+            UniXNU/build/macos-data-seed/static-trustcache.bin
+            UniXNU/build/macos-data-seed/system-trustcache.bin
+            UniXNU/build/macos-data-seed/app-trustcache.bin
           if-no-files-found: error
           retention-days: 3
