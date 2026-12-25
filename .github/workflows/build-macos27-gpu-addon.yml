@@ -287,11 +287,20 @@ jobs:
               manual.mkdir()
               (manual / 'manual-session').write_text('1\n')
 
+              # BRINGUP-MACOS27-UKE-20261219 §1.2: include BOTH NativeAdrenoMetal.publish
+              # and NativeAdrenoMetalV2.publish so WindowServer starts cleanly with V2.
+              v2_pub = work / 'gpu-publish'
+              v2_pub.mkdir()
+              (v2_pub / 'NativeAdrenoMetal.publish').write_bytes(b'1\n')
+              (v2_pub / 'NativeAdrenoMetalV2.publish').write_bytes(b'1\n')
+
               final_addon = out_dir / 'gpuaddon-macos27.bin'
               bbr.script(
                   'addon-add-dir.py',
                   with_absent,
                   final_addon,
+                  'GPUBundles',
+                  v2_pub,
                   'Library/User Template/Non_localized',
                   tmpl,
                   'Library/LaunchDaemons',

@@ -11,13 +11,17 @@ on:
   workflow_dispatch:
     inputs:
       data_gib:
-        description: "Logical APFS container size in GiB (must fit uke 225 GiB userdata)"
+        description: "Logical APFS container size in GiB (64 fits USB SSD or dual-boot partition)"
         required: false
-        default: "192"
+        default: "64"
       volume_uuid:
         description: "CONFIG_XNU_OWNER_DATA_VOLUME_UUID"
         required: false
         default: "BB2462E2-040E-4F82-9C69-CACB7A872551"
+      auto_login_user:
+        description: "Local NAME:PASSWORD for --skip-setup --auto-login (empty to disable)"
+        required: false
+        default: "muyu:1234"
 
 permissions:
   contents: read
@@ -61,13 +65,14 @@ jobs:
       - name: Host tools
         run: brew install openssl@3 ipsw
 
-      - name: Fetch the macOS 27.3 OS member
+      - name: Fetch the macOS 27.3 OS and trustcache members
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          ./unixnu ipsw fetch StaticTrustCache "Cryptex1,SystemTrustCache" "Cryptex1,AppTrustCache" -D ../UniXNU-uke
           ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
 
-      - name: Build the 192 GiB macOS Data seed
+      - name: Build the macOS Data seed (skip-setup + auto-login) and trustcache bundle
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -84,18 +89,24 @@ jobs:
           # Sync official UniXNU/UniXNU scripts/seed-data-grow.py (adds wait_for_container 30s retry on macos-26).
           curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
           mkdir -p build/macos-data-seed
+          EXTRA_ARGS=()
+          USER_SPEC="${{ inputs.auto_login_user }}"
+          if [ -n "$USER_SPEC" ]; then
+            EXTRA_ARGS=(--skip-setup --user "$USER_SPEC" --auto-login)
+          fi
           sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
-            --gib "${{ inputs.data_gib || '192' }}" \
-            --volume-uuid "${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}"
+            --gib "${{ inputs.data_gib || '64' }}" \
+            --volume-uuid "${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}" \
+            "${EXTRA_ARGS[@]}"
           ls -lh build/macos-data-seed/data.dbr
           shasum -a 256 build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
 
       - name: Upload the macOS Data seed
         uses: actions/upload-artifact@v4
         with:
-          name: uke-macos-data-seed-192g
+          name: muyu-macos27-data-seed
           path: |
             UniXNU/build/macos-data-seed/data.dbr
             UniXNU/build/macos-data-seed/data.dbr.sha256
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
