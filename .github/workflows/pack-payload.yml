@@ -67,7 +67,7 @@ jobs:
         run: |
           mkdir -p /tmp/kernel-in
           gh run download "${{ inputs.kernel_run_id }}" -R "${{ github.repository }}" \
-            -n muyu-macos27-phase2 -p "kernel.macho" -D /tmp/kernel-in
+            -n muyu-macos27-phase2 -D /tmp/kernel-in
           ls -lh /tmp/kernel-in/kernel.macho
           sha256sum /tmp/kernel-in/kernel.macho
 
