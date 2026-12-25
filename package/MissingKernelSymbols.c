@@ -109,3 +109,14 @@ sheng_pmgr_run(void)
 // Zero is the honest answer — no preflight ran — and the definition stays weak so the GPU archive's own
 // variable wins the moment this board builds one.
 __attribute__((weak)) volatile uint32_t native_adreno_preflight_ready = 0;
+
+// The Iris 3.0 VPU probe. package/LegacyDisplayProbe.cpp declares it `weak_import`,
+// while scripts/build-macos27-legacy-display.py skips QcomIris when the proprietary
+// vpu30_2v.mbn firmware is absent on a public CI runner. Static kernel linking does
+// not resolve weak_import to 0, so provide a weak no-op fallback that the real
+// UkeVideoProbe.cpp overrides whenever QcomIris is built.
+void uke_video_probe(void);
+__attribute__((weak)) void
+uke_video_probe(void)
+{
+}
