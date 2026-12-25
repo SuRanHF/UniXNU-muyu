@@ -1,0 +1,971 @@
+# Board description of the Xiaomi Pad 7 (uke, SM7675), read by the unixnu build driver.
+schema_version = 2
+
+[board]
+name = "uke"
+soc = "SM8635"
+soc_source = "sm7675"
+os_profile = "macos-27.3-uke"    # thin macOS 27.3 profile: upstream 26C5035r identity + its 53-patch
+                                  # xnu-12377 series, none of the sheng board's [adt]/[root]/[userdata]
+description = "Xiaomi Pad 7 Pro (muyu)"
+kit = "uke"                      # the package/ of this repository appears as kits/uke in the build tree
+
+# The packaging half of the board (docs/porting/packaging.md): scripts/package.sh is the UniXNU
+# repository's templates/package.sh copied unchanged, and it reads exactly one board value here — the
+# path of the driver. Everything else the run needs comes from the sections below and the profile.
+[package]
+# The UniXNU checkout beside this repository. Both layouts this board is built in are siblings: the
+# workspace (work/push/macOS-ForUke + work/push/UniXNU) and .github/workflows/package.yml, which
+# checks the device repository out as `device/` and the core as `UniXNU/` next to it.
+unixnu = "../UniXNU"
+# The `boot` partition of this unit, from `fastboot getvar all` (docs/STATE.md §18: boot_a/b and
+# vendor_boot_a/b are 0x6000000 each, 96 MiB). verify refuses a larger boot.img; the shim + firmware
+# volume + device tree + payload ramdisk of this board are many times smaller, so this is the device's
+# limit and not a budget the build spends.
+boot_partition_bytes = 0x6000000
+
+# The configuration each OS profile packages. "unixnu release" always selects through this table, so a
+# profile named here never depends on the out/ state of the machine that runs it.
+[package.defconfig]
+# macos-27.3-uke — profiles/os/macos-27.3-uke, this board's own thin 26C5035r identity: the macOS
+# prelink track. configs/uke-macos_defconfig sets CONFIG_XNU_BUILD_ARCHIVES=y, which is what makes the
+# kernel step build the archives the prelink reads.
+"macos-27.3-uke" = "muyu-macos_defconfig"
+# macos-27.3-26C5035r — upstream's own 27.3 profile, the identity [ipsw] declares (Mac17,11 / k114cap /
+# 26C5035r): the baseline configuration, the same one [kernel] defconfig names. It builds a boot-test
+# kernel without the archive chain, exactly as the CI round builds it beside the prelink candidate.
+"macos-27.3-26C5035r" = "uke_defconfig"
+
+# The full component selection; the resolver adds dependencies and orders their recipes.
+[components]
+include = [
+  "ArmDTPlatform", "ArmCpu", "ArmVirtPlatform",
+  # ShengUfs is back: the profile's signed root policy it needed exists now (scripts/policies/26C5035r),
+  # and its [kernel] archives entry below returns with it. archive_plan() requires that entry for every
+  # selected kernel-stage component, so the two lines move together.
+  "ShengUfs",
+  # ShengHidInput is absent for a different reason than ShengUfs ever was: build-sheng-hid-input.py
+  # refuses any
+  # target except arm64 iOS 17 ("The original HID ABI builder only supports arm64 iOS 17"), and its
+  # suggested replacement, build-sheng-source-drivers.py, is a compile audit whose output still needs
+  # target-family linking. The menu counts down and boots without an input device, so a prelink round
+  # does not need the touch driver.
+  "SoftwareAES", "ShengNovatekTouch", "AppleKeyStoreState",
+  "RamBlock", "VirtioMmioBlock", "VirtioMmioConsole",
+  # GPU is its own track: its kernel-side components need the A732 firmware pins
+  # (.cache/firmware/uke-gpu) and the owner-built Metal plug-in, which a public runner cannot produce,
+  # and kernel.py:archive_plan requires every selected component with a kernel build recipe to appear
+  # in [kernel] archives. Restore these three lines together with the GPU archive entries.
+  "Adreno740", "AdrenoMetal",
+  # QcaBluetooth and QcomDwc3 are materialized through feeds.toml local overrides (drivers/QcaBluetooth,
+  # drivers/QcomDwc3) and compiled by scripts/build-qca-bluetooth.py and scripts/build-qcom-dwc3.py,
+  # keeping compatibility with older local UniXNU catalogs whose components.toml predates them.
+  "GopFramebuffer", "QcomGeniSpi",
+  "XnuPrelink", "DarwinBoot", "VerifiedRoot", "AirNir", "AdrenoPM4", "AdrenoFirmware", "ArmSmmu4K",
+  "Ath12kWifi",
+]
+
+# The target OS image: the macOS 27.3 universal restore image (it replaced the iPad7,1 iPadOS 17.7.11 image
+# this board was first ported against, and then the macOS 26.5.2 one). Give --ipsw PATH to use a local file;
+# without it the remote url is read with range requests, only the members that are needed.
+[ipsw]
+# macOS 27.3 (26C5035r) universal restore image — upstream's, the one profiles/os/macos-27.3-uke declares.
+# One IPSW serves 50+ boards, so the identity is picked by the four fields below; every kernelcache and
+# system volume is one of its BuildManifest entries.
+#
+# `fetch` is deliberately NOT overridden here: entries are BuildManifest COMPONENT names, and the path
+# is resolved through Manifest[component].Info.Path. A file name such as kernelcache.release.mac17j is
+# not a component and fails with "component ... is not in this IPSW". The OS profile asks for
+# KernelCache, DeviceTree, StaticTrustCache, Cryptex1,SystemTrustCache and — new in 27.3 —
+# Cryptex1,AppTrustCache; the identity below (k114cap, Mac17,11, ApChipID 0x6050, ApBoardID 0x04) is the
+# identity upstream's 27.3 profile prelinks, kernelcache.release.mac17j.
+#
+# Nothing here is re-verified against the 26C5035r BuildManifest: this tree holds no such image, and the
+# 1527-member count above was measured on the 25F84 one. Before the first build, fetch the cache and read
+# the resolved member name:
+#   unixnu ipsw fetch -D . KernelCache DeviceTree
+# and check that Cryptex1,AppTrustCache exists in the 27.3 manifest (it does not exist in 25F84's
+# component list as far as this repository can tell), because a missing component fails the same call.
+url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+product = "Mac17,11"
+version = "27.3"
+build = "26C5035r"
+device_class = "k114cap"
+chip_id = 24656                      # 0x6050 — the identity upstream's 27.3 profile names for Mac17,11
+board_id = 4
+
+[ipsw.sha256]
+# Pinned 2026-11-15 from the 26C5035r members actually fetched into
+# work/push/UniXNU/out/ipsw/26C5035r/ - every value below is copied programmatically from that member's
+# own recording .json, not retyped. They are checked at fetch time (unixnu/ipsw.py: `pin =
+# config['sha256'][Path(name).name]`), so re-fetching a different member now fails loudly instead of
+# silently building against another image.
+"141-22233-021.dmg.aea" = "b7dbb5c6c3ee18ba43fcccb2e865aee008e4388f634bcfbd611b93bf9907d434"  # OS, 11408506880 B
+"141-22145-021.dmg.aea" = "00f80636bede8b709d0f6342ebefef3ec25ac43b3db03e544f4ccf692ada736d"  # Cryptex1,SystemOS, 2483027968 B
+"141-22106-021.dmg" = "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"  # Cryptex1,AppOS, 54525952 B
+"141-22233-021.dmg.aea.trustcache" = "6bc49e0dffade1c61401fd3e087636627f1ae7eca26df9b8890b1cb78ffb2963"  # StaticTrustCache, 445681 B
+"141-22145-021.dmg.aea.trustcache" = "613d7972025f35c9b22993032fb4643fc7d9df9253778d6cd0734af9a19dff99"  # Cryptex1,SystemTrustCache, 3503 B
+"141-22106-021.dmg.trustcache" = "ec5028bf90a6341a267f37356573a007fdbb9b5a2574eb9eae019715b589523c"  # Cryptex1,AppTrustCache, 2135 B
+
+# The raw image for the userdata partition: the OS and SystemOS disk images of the IPSW behind a manifest.
+# first_lba and last_lba are the GPT entry "userdata" of LUN 0, read from the tablet.
+[userdata]
+first_lba = 0x2d3000
+last_lba = 0x7aacefa             # Xiaomi Pad 7 Pro 512 GB UFS LUN0 sda32 (125,667,323 x 4096 B)
+lba_bytes = 4096
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+  # App cryptex added 2026-11-15: the macOS boot checkpoints require the OS *and* App cryptex views under
+  # /System/Volumes/Preboot/Cryptexes, and the 26C5035r image does carry the member - verified in
+  # work/push/UniXNU/out/ipsw/26C5035r/141-22106-021.dmg.json ("component": "Cryptex1,AppOS", 54,525,952 B,
+  # sha256 797bb1e0...23d1), with its trust cache 141-22106-021.dmg.trustcache (Cryptex1,AppTrustCache).
+  # unixnu/userdata.py skips a window whose component is missing from the image, so this is safe on an
+  # image that lacks it; on this image it is present and will be included.
+  { name = "App", component = "Cryptex1,AppOS" },
+]
+# Data objects (SHNGROOT version 2, block_size 4096, flags 3): the kernel reads them itself and never
+# publishes them as block devices. These are the block hash tables of the three root policies in [root],
+# 130 MiB together, which cannot ride in the 96 MiB boot image. NativeUfs opens each as "<window>.vroot"
+# and checks it against that window's signed 544-byte header.
+#
+# They live in THIS repository under scripts/policies/26C5035r/<NAME>/hashes.bin, and only the tables are
+# untracked: build-sheng-source-storage.py says the signed headers ship in the checkout while "the full
+# block tables stay a local input of the userdata image". So the three *headers*, three anchors and three
+# verification records (4,349 B) are added with `git add -f` because .gitignore drops *.bin, while the
+# tables stay local and are produced once by scripts/make-root-policies.py on macOS:
+#   TREE/build/verified-root-<NAME>/hashes.bin   the table     -> this directory
+#   TREE/scripts/policies/<build>/<NAME>/        header, anchor, verification record
+# {tree} below is the build tree, and scripts/unixnu/tree.py merges this repository's scripts/ into it
+# (tree.py:85-92), which is how the staged tree finds these files. A CI kernel build needs only the
+# 4,349 B of headers; a local `unixnu userdata` additionally needs the tables, or it stops with MISSING.
+# scripts/unixnu/test_userdata.py covers the declaration, the 1 MiB placement and the refusals.
+objects = [
+  { name = "OS.vroot", path = "{tree}/scripts/policies/26C5035r/OS/hashes.bin" },
+  { name = "SystemOS.vroot", path = "{tree}/scripts/policies/26C5035r/SystemOS/hashes.bin" },
+  { name = "App.vroot", path = "{tree}/scripts/policies/26C5035r/App/hashes.bin" },
+]
+
+[root]
+# The signed root windows: the APFS volume UUIDs and image digests the owner-root path binds, and the
+# inputs of scripts/make-root-policies.py. They belong in the board, not in profiles/os/macos-27.3-uke:
+# scripts/unixnu/kernel.py:58 reads ctx.board['root'] (never the OS profile) and maps these six keys to
+# XNU_OWNER_ROOT_VOLUME_UUID / _CACHE_VOLUME_UUID / _APP_VOLUME_UUID and UNIXNU_ROOT_*_SHA256, and
+# build-xnu-4k-baseline.sh:489 hard-fails CONFIG_XNU_OWNER_BOOT_MANIFEST without the root volume UUID.
+#
+# The values are properties of Apple's signed 26C5035r disk images rather than of this board, so they are
+# taken verbatim from upstream profiles/os/macos-27.3-26C5035r/profile.toml [root] — and every one of the
+# three digests is confirmed against the image actually on disk in out/ipsw/26C5035r/:
+#   OS        141-22233-021.dmg  14,493,417,472 B  -> the upstream os_image_sha256
+#   SystemOS  141-22145-021.dmg   2,917,138,432 B  -> the upstream systemos_image_sha256
+#   App       141-22106-021.dmg      54,525,952 B  -> the upstream app_image_sha256
+# (all three after AEA decryption, per their .dmg.json records). Same images, same signatures: the policies
+# this board signs describe exactly the volumes it installs.
+# The Data volume UUID is the exception — it is this port's own seed, and it lives in the defconfig as
+# CONFIG_XNU_OWNER_DATA_VOLUME_UUID (BB2462E2-...), see [payload.runtime] below.
+os_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+os_image_sha256 = "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"
+systemos_volume_uuid = "6678E466-2F88-4C56-9408-DC7361BAA0BA"
+systemos_image_sha256 = "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3"
+app_volume_uuid = "F2AEA010-C8EB-4AF8-92A9-4B90781CD668"
+app_image_sha256 = "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"
+# The signed block hash tables do NOT fit in the boot image on this unit, so they travel in the userdata
+# image instead and the kernel bundle carries only the 544-byte signed header of each policy. Measured,
+# not estimated: 32 bytes per 4096-byte block over the actual images
+#   OS        3,538,432 blocks -> 113,229,824 B (108.0 MiB)
+#   SystemOS    712,192 blocks ->  22,790,144 B ( 21.7 MiB)
+#   App          13,312 blocks ->     425,984 B (  0.4 MiB)
+# against boot_partition_bytes = 0x6000000 (96 MiB) for boot and vendor_boot alike, with the payload
+# already at 80 MiB. The OS table alone is larger than the whole partition. This is what makes
+# [userdata] objects below mandatory rather than optional: kernel.py maps this key to
+# XNU_SOURCE_STORAGE_TABLES=userdata, build-sheng-source-storage.py then emits header-only bundles, and
+# NativeUfs reads "<window>.vroot" from the root image (build-sheng-source-storage.py: "NativeUfs reads
+# <window>.vroot from the root image and vr_open checks it against the header").
+tables_in_userdata = true
+
+[payload.runtime]
+# SHAPE copied from the reference sheng board (work/ref-sheng/board.toml [payload.runtime]).
+#
+# Everything this block needs now EXISTS and has been exercised on this host (2026-11-15):
+#   * first-install Data seed: out/uke/macos-27.3-uke/uke-macos/runtime/data.dbr
+#       22,614,176 B packed, 210 GiB container, encoded_sha256 a43d3ee0...80924,
+#       volume UUID BB2462E2-040E-4F82-9C69-CACB7A872551
+#       (made on an x86 Hackintosh from the decrypted OS image: sudo python3
+#        scripts/make-macos-data-seed.py <OS dmg> data.dbr --gib 210)
+#   * owner trust bundle: runtime/owner-trust.bundle (451,264 B), built HERE on Linux from the three
+#       trust-cache components - build-boot-runtime.py needs no macOS for that.
+#
+# enabled = false on purpose, for exactly one reason: runtime.py:110 compares the seed's volume UUID with
+# CONFIG_XNU_OWNER_DATA_VOLUME_UUID of the *compiled* kernel, and this kernel predates the owner-Data path
+# (configs/uke-macos_defconfig keeps CONFIG_XNU_OWNER_DATA_MOUNT / _OWNER_ROOT_TRUST / _VERIFIED_ROOT_PROBE
+# / _OWNER_UNION_SYSTEMOS off). With enabled=true, every `unixnu payload`/`bootimg` stops with
+# "Data seed UUID differs from the compiled configuration" - which would block the device-side loop.
+#
+# To flip it: put CONFIG_XNU_OWNER_DATA_VOLUME_UUID="BB2462E2-040E-4F82-9C69-CACB7A872551" in the defconfig
+# (exactly once - runtime.py:118 demands one match), enable the owner-root configs, rebuild the kernel in
+# CI, then set enabled = true here.
+tool = "scripts/build-boot-runtime.py"
+target = "macos27"
+build = "26C5035r"
+data_gib = 192
+skip_setup = false
+# gpu_addon = false
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+bluetooth_target = "macos27"
+enabled = false
+
+[kernel]
+defconfig = "uke_defconfig"
+# Declared explicitly: the iOS chain uses the arch profile's four-layer default, but a macOS guest
+# drops the soc layer (see the note below) and carries what it still needs in this repository.
+# No soc layer: UniXNU-sm7675-common's soc series targets xnu-10063; its one still-needed hunk
+# (the MPIDR core numbering) lives in patches/xnu/native-smp-secondary-bcm2837.patch.
+patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+# The four-layer series of the resolver: shared arch patches, the SoC platform
+# patches, the OS patches and the board's own. Empty fragments: the board's
+# defconfigs carry the full configuration.
+config_fragments = []
+# Archive builders of the kernel step, in order. They run only for a configuration with
+# CONFIG_XNU_BUILD_ARCHIVES=y (configs/uke-full_defconfig), after the bootstrap pass has left the
+# compile records behind. component: entries are catalog recipes; the rest are scripts of the
+# build tree with their arguments.
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:ArmVirtPlatform",
+  "component:SoftwareAES",
+  # The overlay below is now the measured mac17g layout (native-aes-original-bindings.S was
+  # rewritten from mac17g's own symbol table), so the step can run again.
+  "build-software-aes-bindings.py",
+  # The source storage runtime creates the accelerator through native_software_aes_create() and runs its
+  # static initializer by name; neither symbol exists in the archive the two steps above build (the
+  # initializer is emitted local, the factory is only ever generated). Allenwdk/UniXNU-uke does the same
+  # two steps inside build-software-aes-27.py. Without them the link stops on
+  # "__GLOBAL__sub_I_NativeAES.cpp" / "native_software_aes_create" from SourceStorage.o.
+  "build-software-aes-factory.py",
+  # WITHOUT build-software-aes-bindings.py. The overlay it compiles is in the core checkout
+  # (scripts/data/native-aes-original-bindings.S), so the step itself would run — but its `.set`
+  # values are the measured iPadOS 17.7.11 prelink layout of IOAESAccelerator (0xfffffff004a8…), and
+  # prelink-ABI addresses do not carry across kernelcaches (same argument as build-sheng-platform-power.py
+  # below). With the step absent, libSoftwareAES.a(NativeAES.o) imported createSpecialKeys,
+  # performAESQuantum, completeAESQuantum, disableHardwareKey, performImmediateAES, the base
+  # constructor and the destructor with nothing to define them, and run 41387605078 died at the link.
+  # CONFIG_XNU_NATIVE_AES is off in configs/uke-macos_defconfig for this round, which keeps that
+  # archive out of the link entirely. Reinstating both needs an audit of mac17g's own collection (the
+  # extent emit_prelink.py plans for com.apple.iokit.IOCryptoAcceleratorFamily), not a re-pinned
+  # address set.
+  "prepare-storage-headers.py",
+  # Storage is back (2026-11-15): the policy directory it was waiting for now exists
+  # (scripts/policies/26C5035r, signed on the x86 Mac from this board's own images), so on arm64e the
+  # component takes its authenticated branch — build-sheng-source-storage.py with header-only bundles,
+  # the tables arriving as the [userdata] objects "<window>.vroot". This is the only UFS entry that
+  # returns: build-arm-driver.py NativeUfs --unverified stays out, because that classic driver was
+  # written against the iPadOS 17 IOStorageFamily headers and does not compile against the 26-train
+  # headers prepare-storage-headers.py prepares. configs/uke-macos_defconfig therefore sets
+  # CONFIG_XNU_NATIVE_UFS and, for the same round, native-ufs-root=1 in kernel_args finally points at a
+  # driver that is in the kernel.
+  "component:ShengUfs",
+  # The source runtime itself, the way the official boards run it: UniXNU-sheng's [kernel] archives name
+  # "build-sheng-source-storage.py --policy-dir scripts/policies/<profile>" directly after
+  # component:ShengUfs — "so the source storage archive and root-policies.bin the defconfigs link no
+  # longer depend on a leftover of an earlier build" (unixnu.com/zh/devices/sheng#arm64e-os). Without
+  # the entry the adapter still runs, because build-arm-driver.py delegates to it on arm64e, but that
+  # fallback passes no --policy-dir and leaves the order implicit. The archive it writes is
+  # {tree}/build/sheng-source-storage/libShengSourceStorage.a, which CONFIG_XNU_EXTRA_LD_ARCHIVES
+  # force-loads — the same wiring Allenwdk/UniXNU-uke uses on this device.
+  "build-sheng-source-storage.py --policy-dir scripts/policies/26C5035r",
+  # WITHOUT build-arm-driver.py NativeUfs --unverified: the classic driver above, superseded.
+  # WITHOUT build-ufs-original-bindings.py: it binds IOBlockStorageDevice from a *prelinked* candidate
+  # and insists the plan's original_sha256 equals kernelcache.release.ipad7 (f18b4df8… in the script),
+  # so on this port it fails twice over — the provenance is the iPadOS 17 image, and the candidate this
+  # workflow stages comes from a --skip-prelink build whose JSON carries no prelink plan at all.
+  # The source runtime carries its own bindings; nothing here asks for the unverified ones any more.
+  "component:RamBlock",
+  "component:VirtioMmioBlock",
+  "component:VirtioMmioConsole",
+  "build-mockfs-fixture.py",
+  # WITHOUT build-sheng-platform-power.py: it inherits ApplePMGR AON slot addresses from a recorded
+  # audit and refuses any kernelcache other than kernelcache.release.ipad7 (same f18b4df8…) —
+  # "Recorded bindings are for another kernelcache". Those addresses are prelink-ABI values that do not
+  # carry across kernelcaches, so re-pinning the hash would bind the wrong ones. CONFIG_XNU_SHENG_PMGR
+  # stays on, and its call site (zzz-boot-progress.patch) is not in this arch series, so the define is
+  # inert here and nothing needs the archive to link.
+  # "build-sheng-platform-power.py",
+  "build-libpthread-kernel.py",
+  # "component:ShengHidInput",
+  "component:AppleKeyStoreState",
+  # macOS 27.3 (26C5035r) Adreno 732 + owned GOP display backend (NativeLegacyDisplay +
+  # NativeGOPPresenter + LegacyDisplayProbe + KeyStoreProbe + NativeKeyStoreEvents +
+  # ShengEthernet + GpuPowerProbe), bound to legacy-display-26C5035r.json & net-ether-26C5035r.json.
+  # prepare-uke-gmu / component:Adreno740 / build-native-adreno-kits / build-adreno740-accelerator
+  # build the NativeAdreno driver & firmware slots before build-macos27-legacy-display.py.
+  "prepare-uke-gmu.py",
+  "component:Adreno740",
+  "build-native-adreno-kits.py",
+  "build-adreno740-accelerator.py",
+  "build-macos27-legacy-display.py",
+  # --- not runnable on a public runner; re-enable when the inputs exist -------------------------
+  # Kept visible instead of deleted so the full build's shape stays readable.
+  #
+  #   build-native-legacy-display.py
+  #       gated by audit-mobile-graphics-legacy.py against a previously qualified candidate.
+  #   build-gpu-addon-blob.py
+  #       packs the owner-built Metal plug-in bundle, which no clean tree has.
+  #
+  # "build-native-legacy-display.py",
+  # "build-gpu-addon-blob.py",
+  # build-boot-log.py compiles package/{UkeLastLog,BootWatchdogPolicy,CrashLogProbe}.c with this
+  # kernel's own ABI. UkeLastLog is what puts a msgbuf snapshot into the pram window every 500 ms
+  # (sheng-log=1 in kernel_args), and the UEFI side (ukePkg/Drivers/UkeUsbLogDxe) copies that window
+  # into a RAM disk it serves over USB, which is how a kernel log becomes readable without a
+  # photograph. The other two are inert here (XNU_WATCHDOG_POLICY and CONFIG_XNU_BOOT_PROGRESS are
+  # off) but they are what the device series calls into, so keep them compiling.
+  "build-boot-log.py",
+  # The CDC-ACM log console over DWC3 (package/uke_usb.c, ported from the sirius port). Its object
+  # joins libUkeLastLog.a, so this must come after build-boot-log.py.
+  "build-uke-usb.py",
+  # libQcomXnuUsbDebug.a (package/qcom-usb-debug), built against this tree's own compile records with
+  # soc/Uke.h. The kernel links it when CONFIG_XNU_QCOM_USB_DEBUG is on, which it now is.
+  "build-qcom-usb-debug.py",
+  # libQcomDwc3.a (drivers/QcomDwc3 + package/UsbProbe.cpp): the official route. The script generates the
+  # two base classes from scripts/usb-{xdci,xhci}-26C5035r.json, compiles the driver against them, reads the
+  # compiled vtables back entry by entry to prove each one authenticates with the original slot's
+  # diversity, and emits the branch stubs that bind them to the prelinked collection's own code.
+  # configs/uke-macos_defconfig force-loads the archive; `usb=1` decides at boot whether it runs.
+  # bit157 USB debug owner: the CDC-ACM log console takes the DWC3, so the official
+  # host owner (build-qcom-dwc3.py) is off until the debug port is proven.
+  "build-qcom-dwc3.py",
+  # libQcaBluetooth.a (drivers/QcaBluetooth + SM7675 UART10 + WCN6750 WcnPower + BluetoothProbe):
+  # upstream QcaBluetooth extended with WCN6750 (3 Mbaud, msbtfw12/msnv12) and macOS 27.3 /dev/cu.BLTH
+  # (qbt_tty.c). BluetoothFirmware.c is compiled by build-sheng-source-storage.py into libShengUfs.a
+  # (matching upstream sheng). configs/uke-macos_defconfig force-loads libQcaBluetooth.a; `bluetooth=1`
+  # enables the worker thread at boot.
+  "build-qca-bluetooth.py",
+  # libUkeUfsLog.a (package/UfsLog.cpp + package/UfsLogKernel.c): the freestanding UFS transport that
+  # gives UkeLastLog.c's userdata half its native_ufs_log_* symbols without CONFIG_XNU_NATIVE_UFS.
+  # configs/uke-macos_defconfig force-loads it through CONFIG_XNU_EXTRA_LD_ARCHIVES, so a configuration
+  # with CONFIG_XNU_LOG_USERDATA=y links it and one without builds it and links nothing.
+  "build-ufs-log.py",
+  # The comparison kernel the fileset prelink reads, last, as upstream's 26/27 archives do:
+  #   "The 27 kernel archives end with build-fileset-release-reference.py --tree ., the comparison
+  #    kernel the prelink step reads." (docs/devices/sheng.md)
+  # It asserts the four archives above it (corecrypto both flavours, ArmDTPlatform, ArmCpu, libpthread),
+  # so the position matters. It runs only for a configuration with CONFIG_XNU_BUILD_ARCHIVES=y; the
+  # workflow builds it explicitly for uke-nodisplay_defconfig, which has no archives.
+  # --lto (round-b2): the native kernel is LTO now and the matcher's `pac-checked-shape` anchors went
+  # 113 -> 1,059 while `reference-order` stayed flat at ~4,39x -- because this comparison kernel was
+  # still the non-LTO snapshot. Its earlier --lto attempt died before linking and the reason was
+  # invisible; the builder now prints it and the artifact carries fileset-reference/*.log, so retry
+  # with the diagnostics in place (docs/11 §38).
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+# Adreno 732 (uke) board values for the native GPU driver. The driver carries
+# an A740 and an A732 profile; scripts/check-uke-gpu.py compares these values
+# with a device DT dump, and scripts/prepare-uke-gmu.py turns the recorded DT
+# facts into the headers NativeAdreno consumes. The catalog values are from
+# MCC45TR/senemos-uke-kernel-mainline patch 0036 (public A732 entry), not a
+# device run.
+[gpu]
+model = "Adreno735"
+chip_id = "0x43030b00"
+compatible = "qcom,adreno-gpu-gen7-11-0"
+family = "ADRENO_7XX_GEN2"
+gpu_base = "0x3d00000"
+gpu_size = "0x40000"
+gmu_base = "0x3d68000"
+gmu_size = "0x37000"
+gmu_pdc_base = "0xb280000"
+gmu_pdc_size = "0x10000"
+gpucc_base = "0x3d90000"          # qcom,cliffs-gpucc
+gpucc_size = "0xa000"
+gcc_base = "0x100000"             # qcom,cliffs-gcc
+smmu_base = "0x3da0000"
+smmu_size = "0x40000"
+sid_user = 0x00
+sid_secure = 0x02
+sid_gmu = 0x05
+gmem_bytes = "0x180000"           # 1.5 MiB
+gmu_chip_id = "0x70b0000"         # a6xx_info.gmu_chipid for 0x43030b00
+gmu_cgc_mode = "0x00020202"
+preempt_record_bytes = "0x225000"  # 2196 KiB
+# Reserved GMU payload pool: physical pages the driver adopts over IODeviceMemory::withRange
+# instead of allocating from the kernel VM after userland has wired it. Must match the ADT's
+# gmu-memory node (scripts/make-uke-adt.py) and the "GMU Pool" entry of the muyu UEFI memory map.
+gmu_pool_base = "0xc8000000"
+gmu_pool_bytes = "0x2000000"
+ubwc_version = 4
+ubwc_swizzle = 6                  # Adreno 735 (muyu, cliffs)
+highest_bank_bit = 16
+gmu_core_clock_hz = 220000000     # GMU core clock target for the A735
+gmu_hub_clock_hz = 200000000
+# Collected from live Xiaomi Pad 7 Pro (muyu, SM8635) DT: 11 Adreno 735 power levels.
+frequencies_mhz = [1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255]
+num_pwrlevels = 11
+initial_pwrlevel = 10
+min_pwrlevel = 10
+max_pwrlevel = 0
+firmware_sqe = ["gen71100_sqe.fw", "gen71500_sqe.fw", "a732_sqe.fw"]
+firmware_gmu = ["gen71100_gmu.bin", "gen71500_gmu.bin", "a732_gmu.bin"]
+firmware_zap = ["gen71100_zap.mbn", "gen71500_zap.mbn", "a732_zap.mbn"]
+firmware_source = "/vendor/firmware + /odm/firmware"
+
+[gpu.firmware_pins."gen71100_sqe.fw"]
+bytes = 67348
+sha256 = "eee95622aa1e487e96de55469a65c5642ce9b8c724f9da768c79fe54df760eff"
+
+[gpu.firmware_pins."gen71100_gmu.bin"]
+bytes = 80680
+sha256 = "435c7bac9a328b8a100df930b84b65b4d579e42be44785d0e60e3729291bb864"
+
+[gpu.firmware_pins."gen71100_zap.mbn"]
+bytes = 12088
+sha256 = "759988036b01b6474802b995c5d0815ff6741d079771e10d17711e3c76e303b3"
+
+[kernel.prelink]
+# kits/XnuPrelink is the catalog's own path for this kit (components.toml: path = "kits/XnuPrelink").
+# The tree materialises the kits/<feed name> symlinks from feeds.toml, and the board copy is the
+# `XnuPrelink` entry there, so the alias name kits/NativePrelink does not exist in the tree: naming it
+# here made pass 3 die with
+#   can't open file '.../tree/kits/NativePrelink/emit_prelink.py': [Errno 2] No such file or directory
+# (CI runs 42080292233 and the one after it). The compatibility alias is provided in this repository
+# as a symlink for the audit scripts that hardcode it, which is all it was ever needed for.
+tool = "kits/XnuPrelink/emit_prelink.py"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+# kernelcache.release.mac17j — the KernelCache entry of the k114cap/Mac17,11 identity declared in
+# [ipsw] (26C5035r), read through the same pipeline the driver uses (IM4P payload, LZFSE decode, keep
+# the single 0x0100000c slice).
+#
+# INHERITED, NOT MEASURED HERE: this digest is upstream's for exactly this member of exactly this
+# identity (profiles/os/macos-27.3-26C5035r, [kernel.prelink] kernelcache_sha256).
+# CONFIRMED 2026-11-15: the 26C5035r image is now in the tree, and the sha256 of its decoded kernelcache
+# (work/push/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed, 124,518,400 B) is exactly the pinned value
+# below, so this is a measured match and not a guess. kernel.prelink() compares it and stops with "does not
+# match the kernelcache this board was qualified against" if a future image differs.
+#
+# The values it replaces: 697e01d6… was kernelcache.release.mac17g of the 25F84 image (the identity this
+# board declared until the OS profile moved to 27.3, and still the cache the uke prelink round was
+# measured against), and f18b4df8… before that was kernelcache.release.ipad7 — the iPadOS 17.7.11 image
+# the board was ported against; scripts/inspect-target-prelink.py still asserts it for that cache.
+# Inherited pins are silent with the wrong IPSW and only fail here, at fetch time.
+kernelcache_sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+slide = "-0x1000000"
+# _amfi_register_mac_policy (26C5035r AppleMobileFileIntegrity, from profiles/os/macos-27.3-26C5035r).
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4"
+# Unchanged from the 25F84 round, and unverified for this collection: upstream's 27.3 profile declares no
+# slide at all (it describes mac17j as a fileset that stays at its linked addresses, "there is no slide"),
+# while this board has slid the mac17g collection by -0x1000000 since the port began. Whether that offset
+# is still right for mac17j cannot be settled without the 26C5035r kernelcache; a wrong slide shows up as
+# a kernel that faults at its first fetch, not as a build error.
+# Upstream macos-27.3-26C5035r 67-root startup closure (adds FSKit lifs, EndpointSecurity,
+# driverkit.serial, UVCService, TimeSync/gPTP, IONetworkingFamily, AppleSystemPolicy, quarantine,
+# DiskImages, HFS, AppleMultitouchDriver, IOBluetoothFamily, IO80211Family, AppleHIDKeyboard,
+# IOGraphicsFamily, AppleFDEKeyStore) plus the two AppleOnboardSerial/AppleSMC exclusions.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.filesystems.hfs.kext",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.security.quarantine",
+  "com.apple.AppleSystemPolicy",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOTimeSyncFamily",
+  "com.apple.plugin.IOgPTPPlugin",
+  "com.apple.driver.AppleDiskImages2",
+  "com.apple.driver.DiskImages",
+  "com.apple.driver.DiskImages.FileBackingStore",
+  "com.apple.driver.DiskImages.KernelBacked",
+  "com.apple.driver.DiskImages.RAMBackingStore",
+  "com.apple.driver.DiskImages.ReadWriteDiskImage",
+  "com.apple.driver.DiskImages.UDIFDiskImage",
+  "com.apple.driver.AppleMultitouchDriver",
+  "com.apple.iokit.IONetworkingFamily",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "com.apple.iokit.IOBluetoothFamily",
+  "com.apple.iokit.IO80211Family",
+  "com.apple.iokit.EndpointSecurity",
+  "com.apple.driver.AppleHIDKeyboard",
+  "com.apple.driver.AppleTopCaseHIDEventDriver",
+  "com.apple.driver.AppleInputDeviceSupport",
+  "com.apple.iokit.IOGraphicsFamily",
+  "com.apple.driver.driverkit.serial",
+  "com.apple.UVCService",
+  "com.apple.driver.AppleFDEKeyStore",
+  "com.apple.filesystems.lifs",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]
+
+[firmware]
+config = "uke"                   # Resources/Configs/uke.toml in the Mu-Silicium checkout (--uefi)
+dsc = "Platforms/Xiaomi/ukePkg/uke.dsc"
+fd = "Build/ukePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+preflight = ["scripts/check-uke.py"]
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Xiaomi",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+DEVICE_MODEL = "uke"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "uke-research"
+
+# The ramdisk of the boot image: a FAT volume with the UniXNU config, the kernel, its device tree and
+# the optional trust cache and Data seed. The loader (DarwinBoot) is part of the firmware volume.
+[payload]
+volume = "MUYUESP"
+size_mib = 48
+timeout = 5
+# A prelinked macOS kernel is a kernel collection (~130 MiB uncompressed); LZMA_ALONE takes it to
+# ~23 MiB so the full payload fits easily in a 48 MiB RAM-only fastboot boot image.
+compress_kernel = true
+loader = "firmware"
+title = "macOS 27.3 (26C5035r) - Xiaomi Pad 7 Pro (muyu)"
+# The firmware's Tools menu: without it the payload carries no Tools entry and the Advanced Logger QR
+# exporter (Driver/AdvancedLogDxe) has no way in. payload.py:243 emits the entry only when this is set.
+tools = true
+# Which entry the countdown picks. "tools" reaches Tools -> Advanced Logger (the QR log exporter) on a
+# board with no usable keys; "xnu" is the normal boot.
+default = "xnu"
+dram_size = "0x80000000"             # Low 2 GiB DRAM bank (0x80000000-0x100000000), matching UniXNU-sheng for low-bank outside adoption.
+dram_base = "0x80000000"             # Matches dts/uke.dts memory@80000000.
+skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
+panic_screen = true                  # native XNU panic output; Font.h is vendored in scripts/
+# The signed root-policy bundle build-sheng-source-storage.py writes: with
+# XNU_SOURCE_STORAGE_TABLES=userdata only the 544-byte header of each policy travels here, as
+# Payloads/kernel.macho.vroot, and payload.py:155-158 refuses a bundle whose header count or length does
+# not match the file. The hash tables themselves ride in the userdata image as the "<window>.vroot" data
+# objects. Same key, same path and same reason as Allenwdk/UniXNU-uke's board.toml on this device; a
+# missing one is silent — the kernel then has no policy to authenticate the root against.
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+# The pin below is the StaticTrustCache of the 25F84 image, so it does not belong to the 26C5035r one this
+# board now declares. Commented out rather than carried: payload.py only applies the list to a trust cache
+# passed with --trust-cache, so leaving the old value would reject the new image's cache while removing it
+# accepts any. Neither is a decision this change can make without the image — re-derive it with
+#   unixnu ipsw fetch -D . StaticTrustCache   # then sha256sum the member it extracts
+# and put the digest back here.
+# trust_cache_sha256 = [
+#   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
+# ]
+# The owner-built Metal addon (build-gpu-addon-blob.py, produced by the kernel
+# archives above): payloads/kernel.macho.gpuaddon, placed by the DarwinBoot
+# loader after the trust caches and staged into Data by kern_exec.c.
+# gpu_addon = "build/uke-gpu-addon/gpu-addon.z"
+kernel_args = [
+  # Phase-2 ZERO-UFS-WRITE bare-metal macOS 27.3 (26C5035r) first-console bring-up on Xiaomi Pad 7 Pro (muyu).
+  # MANDATORY SAFETY: native-source-storage=0, native-ufs-root=0, data-persist=0, log=0, sheng-log=0
+  # guarantee ZERO writes to UFS / userdata (preserving HyperOS /data 100% untouched).
+  # MANDATORY DISPLAY: -v -enable_kprintf_spam -uketextconsole keep framebuffer text console alive.
+  "-v",
+  "-enable_kprintf_spam",
+  "-uketextconsole",
+  "debug=0x14a",
+  "uke-gic=0",
+  "armcpu-spi-ipi=1",
+  "armcpu-edge=1",
+  "smp=1",
+  "edge-prime-cpu=7",
+  "use_contiguous_hint=0",
+  "-no_slto_panic",
+  "uke-stall-off=1",
+  "timebase-hz=24000000",
+  "kt_fixed_zones=120",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-pm=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "fb-bgra=1",
+  "fb-half=2",
+  "vsync=120",
+  "ethernet=1",
+  "buttons=1",
+  "backlight=1",
+  "aks=1",
+  "aks-sls=3",
+  "no-lc=1",
+  "cs-lazy=1",
+  "pmgr=2",
+  "disable-watchdogd=1",
+  "native-source-storage=0",
+  "native-ufs-root=0",
+  "data-persist=0",
+  "log=0",
+  "sheng-log=0",
+  "uke-wifi=0",
+  "bluetooth=0",
+  "usb=0",
+  "touch=0",
+  "keyboard=0",
+  "adsp=0",
+]
+# macOS 27.3 (26C5035r) signed-text fixup (from UniXNU-sheng/board.toml): QuartzCore's
+# IOMFBDisplay::framebuffer_pixel_format keeps 8-bit BGRA instead of half-float under vmm-present.
+# Replaces the obsolete iPadOS 17 (21H461) fixups (including the BTAudioHALPlugin disable stub).
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.15,63b7ca8,68008052,28008052",
+]
+
+[payload.adt]
+# The kernel panic-log region: the 2 MiB tail of the 5 GiB high run, carved out of the managed window
+# (dts/uke.dts memory@8c0000000 stops at 0x9FFE00000 for exactly this) so it is real DRAM that XNU's VM
+# never allocates. devicetree.py writes TWO things from this one value, because XNU reads two things:
+#   * a TOP-LEVEL `pram` node with `reg = <0x9FFE00000 0x200000>` -- check_for_panic_log() resolves it
+#     with SecureDTLookupEntry(0, "pram") from the ROOT node (pexpert/gen/device_tree.c FindChild walks
+#     direct children only), so the `/chosen/pram` this used to emit was never found at all and the
+#     panel said "pram=0 size=0" every round;
+#   * /chosen/embedded-panic-log-size = 0x200000, the length it maps and writes. It must be <= reg[1]
+#     (native-dt-panic-region.patch returns early otherwise) and it is the ONE place that number may
+#     live now: the [adt.chosen.u32] copy that said 0x380000 is gone, and devicetree.py refuses to
+#     build if a board declares its own again.
+# Round b158 removed this line and the kernel came back to life with a panel message, so something on the
+# pram path killed it silently in b156. Two candidates share this one switch, and b159 separates them: the
+# node is back (so XNU's own check_for_panic_log() maps the region as Apple intends), while the EARLY_BOOT
+# snapshot in package/UkeLastLog.c - our own write, at a point where nothing is even printed yet - is gone.
+# panic_region = "0xFF800000:0x380000"   # off for this round: with the node + the size property
+# present the kernel dies before the console (b156 vs b158, and again after the address was moved
+# to upstream uke's 0xFF800000 in b175). The upstream uke repository does configure it, so the
+# difference is in this tree's pram-path patches, not in the value; until that is settled the marks
+# and the GIC diag need a kernel that starts, so the node stays out for this round.
+tool = "scripts/make-uke-adt.py"
+chip_id = "6050"                      # T6050 (Mac17,11), synced with UniXNU-sheng macos-27.3-26C5035r
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = [
+  "0xa7000000:0x010c0000",   # UEFI FD / Info Blk / Log Buffer / Stack / SEC/Sched/FV BsData
+  "0xae000000:0x0a000000",   # Reserve loader initrd (0xaeca1018) + UEFI RtData fragments (0xb0..0xb1) + ABL initrd (0xb2..0xb8)
+  "0xc8000000:0x02000000",   # GPU GMU Pool
+  "0xd0000000:0x00010000",   # UkeAudioProbe fixed ADSP DMA buffer
+  "0xe5400000:0x01040000",   # Display Reserved (splash_region) tail
+]
+owned_memory_excluded_ranges = 16     # DarwinBoot fills this with the within-window reserved ranges (high-bank holes, pram window, boot stamps).
+loader_inputs = true                  # DarwinBoot fills darwinboot-loader-inputs so outside-bs=1 safely excludes the payload disk.
+                                      # Enabled after the uke_mark panic fix: the merged DarwinBoot only reserves the window head and
+                                      # relies on this table; without it XNU can allocate over the pram/mark/payload windows and freeze
+                                      # minutes into a boot (bt128). The old loader reserved the whole window, so bt126 did not need it.
+owned_memory_size = "0x180000000"     # 6 GiB high DRAM window (verified on 12 GB Xiaomi Pad 7 Pro / muyu)
+                                      # Ladder if DarwinBoot reports Out of Resources or the VM misbehaves:
+                                      # 0xC0000000 (3 GiB) -> 0x80000000 (2 GiB). 12 GB reference used 4.75 GiB.
+# The OS volume of the image this board installs, i.e. the same value as [root] os_volume_uuid and
+# upstream profiles/os/macos-27.3-26C5035r [payload.adt] root_match_volume_uuid. It was 04769D26-...
+# until 2026-11-17: that is the OS volume of iPadOS 17.7.11 21H461 (profiles/os/ipados-17.7.11-21H461
+# os_volume_uuid), the image this port started from, so /chosen/root-matching named a volume that is
+# not on this unit and IOFindBSDRoot could never match. The official macOS reference is explicit about
+# this failure mode: "xnu waits for IOMedia, default matching Content=Apple_HFS; select the root by
+# the verified BaseSystem APFS volume UUID, do not keep the default HFS selection"
+# (Jelly10086/macOS-ForSheng docs/status.md, pinned in docs/MACOS-REFERENCE.md).
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+# mount(8) phase 1 requires a boot manifest hash to name /private/preboot/<hash>.
+# uke has no Apple personalization manifest, so this is an explicit bring-up
+# owner boot-set identity (SHA-384 of "UkeBringup.BootSet.v1\0"), not Apple data.
+# Removed: with CONFIG_XNU_OWNER_BOOT_MANIFEST=y, native_owner_publish_boot_manifest() computes and
+# publishes /chosen/boot-manifest-hash + owner-boot-manifest-domain from the verified OS + SystemOS
+# digests and refuses with EAUTH (80) if /chosen/boot-manifest-hash already exists in the ADT.
+# boot_manifest_hash = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
+cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
+packed_data_ramdisk = true
+persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
+ipad_identity = true
+unique_chip_id = "required"          # the platform seed is not stored in any repository
+
+# Image parameters come from the Mu-Silicium device config; [bootimg.image] would override them.
+
+# The stock ABL powers the panel off when the device tree has no splash region, so add it.
+[bootimg.image]
+header_version = 4
+base           = 0x00000000
+kernel_offset  = 0x00008000
+tags_offset    = 0x01e00000
+pagesize       = 4096
+
+[[bootimg.dtb_node]]
+path = "/reserved-memory/splash_region"
+props = [
+  { name = "label", type = "s", value = "cont_splash_region" },
+  { name = "reg", type = "x", value = ["0x0", "0xe3940000", "0x0", "0x2b00000"] },
+]
+
+# The boot image has no ramdisk. The payload is the vendor_boot vendor ramdisk,
+# which the ABL loads at 0x1000000; UkeBootMemoryDxe publishes this range as
+# the FAT volume the boot manager scans.
+[[bootimg.dtb_node]]
+path = "/chosen"
+props = [
+  { name = "linux,initrd-start", type = "x", value = ["0x1000000"] },
+  { name = "linux,initrd-end", type = "x", value = ["0x6000000"] },
+]
+
+[device_tree]
+source = "device:dts/muyu.dts"
+include_dirs = ["soc:dts"]
+
+# Board ADT overrides on top of the OS profile identity (from profiles/os/macos-27.3-26C5035r).
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+manufacturer = "Apple Inc."
+secure-root-prefix = "md"
+
+# The GMU pool rides as a top-level node; the panic log's top-level
+# `pram` node is generated from [payload.adt] panic_region, not from here.
+[adt.chosen.u32]
+# No Apple CTRR on this SoC, so XNU must be *told* that. osfmk/arm64/machine_routines.c keeps
+# _unsafe_kernel_text_initialized false until /chosen/kernel-ctrr-to-be-enabled exists as a 32-bit value
+# (iBoot writes it on Apple silicon), and ml_unsafe_kernel_text() then hits assert() — which a DEVELOPMENT
+# build keeps. dtrace's sdt_init() is the first caller at STARTUP, so the boot dies there:
+#
+#   Assertion failed: _unsafe_kernel_text_initialized at pc 0xfffffff00bc2b8f4 …
+#
+# That is exactly what b286's panic screen shows. Both reference boards declare this (Allenwdk/UniXNU-uke
+# board.toml "No Apple CTRR on this board; XNU TUNABLES requires an explicit 32-bit value", sheng
+# "This SoC has no CTRR: kernel text stays writable by hardware, which XNU must be told"), and 0 is the
+# truthful value: no hardware text lockdown here. ctables/verify fixtures in the reference check the
+# missing/wrong-width/unprotected/protected cases; the missing case is this board until now.
+kernel-ctrr-to-be-enabled = 0
+# Disable DEVELOPMENT-kernel 500 us interrupt-masked panic (SCHED_HYGIENE_MODE_PANIC -> OFF),
+# which tripped at 533 us during bt162-wifi-live boot (osfmk/arm/arm_init.c:130).
+interrupt-masked-debug-mode = 0
+# `embedded-panic-log-size` deliberately absent: panic_region writes it, and
+# SecureDTGetProperty returns the FIRST property of a name, so a copy here wins
+# over the one that matches pram.reg -- which is how 0x380000 (the old
+# 0xFF800000/llcc_lpi size) came to describe a 0x200000 region and made
+# check_for_panic_log() bail out. devicetree.py now refuses the combination.
+# SecureBootModel=Disabled, in the only form XNU reads it. AppleImage4 asks the security state whether this
+# is a production device before it reads a nonce slot; on this board there is no such slot, so it reports
+# "failed to read nonce slot data: 2" for every magazine and then waits. Production status 0 with security
+# mode 1 is development/permissive: the same four values the community's working QEMU reference ADT sets
+# for --ipad-identity, and the same ones an OpenCore config expresses as SecureBootModel=Disabled.
+certificate-production-status = 0
+effective-production-status-ap = 0
+certificate-security-mode = 1
+effective-security-mode-sep = 1
+# Apple's own Mac17,2 device tree (decoded to work/analysis/ref/mac17g.adt) carries the rest of this set,
+# which Image4 consults before it reads a nonce slot: the AP-side security mode, downgradability and the
+# nonce-retrieval permission. uke declared four of them and no nonce at all, which is why every magazine
+# reports "failed to read nonce slot data".
+effective-security-mode-ap = 1
+security-downgradable = 1
+allow-ap-nonce-retrieval = 1
+image4-allow-magazine-updates = 1
+secure-boot = 0
+board-id = 4
+security-domain = 1
+amfi-only-platform-code = 1
+
+[adt.chosen.asmb.u64]
+lp-sip0 = 0
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.chosen.string]
+# Apple's own Mac17,2 device tree carries this in /chosen, next to the security-mode keys, and the value
+# is "sha2-384". Nothing on this board provided it, and the kernel panics with
+#   panic: non-sensical crypto hash method
+# from Apple's nonce path (the collection's strings put it next to
+# IOReturn AppleMobileApNonce::_retrieveNonce), which is also why every magazine reports that it cannot
+# read a nonce slot: without the hash method the slot contents cannot be interpreted at all.
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+cryptex1-certificate-format = "x509"
+boot-uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+apfs-preboot-uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.chosen.bytes]
+mac-address-wifi0 = "020000756750"
+# The boot nonce itself. On Apple silicon iBoot writes it into /chosen and Image4 reads it back through
+# the magazine path; nothing on this board produces one, so the slot read fails for every magazine.
+boot-nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+# Must NOT be pre-populated in /chosen when CONFIG_XNU_OWNER_BOOT_MANIFEST=y:
+# native_owner_publish_boot_manifest() publishes it dynamically from the verified OS + SystemOS
+# policies and returns EAUTH (80) if /chosen/boot-manifest-hash is already present.
+# boot-manifest-hash = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
+
+# /chosen/machine-timeouts: XNU's own watchdog for "preemption was disabled too long". Round b142 tripped
+# it and died at
+#   Preemption disable timeout exceeded: 141.579 ms >= 6.250 ms (start: 993638512, end: 996356831)
+# before printing anything else worth reading. Two things make that trip uninformative here rather than
+# decisive:
+#   * the skip predicate (kprintf_spam_mt_pred, osfmk/arm/preemption_disable.c:459) treats "no serial
+#     output" as "kprintf spam is off", so on a board with no UART the watchdog stays armed even though
+#     the text console is the only way out of this kernel, and
+#   * a 141 ms window is the kext-load/security-policy stall this board is already known to sit in
+#     (AppleImage4 waits for a nonce slot that does not exist; see the security keys above), not a
+#     separate fault: the watchdog fires inside the wait it is supposed to diagnose.
+# OFF, not traced. TRACE (1) was tried first and is worse: it keeps the measurement, and the measurement
+# itself is what round b144 died on. With the mode non-zero, the first 0->1 preemption disable calls
+# _prepare_preemption_disable_measurement() (osfmk/arm/preemption_disable.c:325), which unconditionally
+# calls ml_set_interrupts_enabled_with_debug(false) -- a call that asserts the hardware was fully
+# UNmasked -- and on this board the first preemption disable happens with I and F already masked:
+#   machine_routines_common.c:1128 Assertion failed: state & DAIF_STANDARD_DISABLE == 0
+#   (0xc0 == 0x0, 192 == 0) at pc _ml_set_interrupts_enabled_with_debug+0x1e8,
+#   lr __prepare_preemption_disable_measurement+0x44
+# So both hygiene symptoms this board has produced -- the 141 ms timeout of b142 and this assertion --
+# come from the same optional instrumentation. OFF (0) removes the measurement path, which is the only
+# thing that reaches that assertion from here.
+#
+# OPEN, and worth answering rather than forgetting: XNU expects the first preemption disable to happen
+# with interrupts enabled. On this board it happens with them masked, which is legal but not Apple's
+# boot order -- either early init disables preemption before ml_set_interrupts_enabled(TRUE) is reached,
+# or the loader hands off with DAIF masked where iBoot would not. Once that is understood, SCHED_HYGIENE
+# can be turned back on (mode 2) and the timeout becomes a useful tripwire again instead of a wall.
+[adt.chosen.machine-timeouts.u32]
+sched-preemption-disable-mode = 0
+interrupt-masked-debug-mode = 0
+
+[adt.defaults.u32]
+sleep-disabled = 1
+# vmm-present tells Apple's code — the binary kexts read /defaults/vmm-present, the string is in
+# kernelcache.release, and pe_init.c:38 binds it as TUNABLE_DT(PE_vmm_present, "/defaults", "vmm-present")
+# — that this machine runs under a hypervisor, so AMFI does not wait for an ApplePMGR service it can never
+# find. That is exactly the condition scripts/unixnu/payload.py:check_native_root() exists to prevent, and
+# declaring it here is the framework's own documented escape for such a board ("A board whose device tree
+# declares vmm-present has no PMGR for AMFI to wait for; it needs no PMGR stand-in"). Why this board needs
+# the escape now: CONFIG_XNU_NATIVE_UFS is on, and NativeUfs.cpp:2089 returns false without
+# native-ufs-root=1, so storage exists only if that gate is passed — while the gate's other exit, the
+# _sheng_pmgr_run symbol from SHENG_PMGR, is unbuildable on this train (its archive inherits ApplePMGR slot
+# addresses audited on the iPadOS 17 kernelcache).
+# What it does NOT change, checked in the source before setting it: the only PE_vmm_present consumer in XNU
+# is allow_research_modes() (bsd/sys/code_signing.h:198), which is an or-chain whose other arms are the ESDM
+# fuses and PE_i_can_has_debugger — and this board already boots with -v, debug=0x14e, so research modes are
+# already allowed. kern.hv_vmm_present is informational. If a future round regresses in a place that branches
+# on VM presence, this single line is the suspect and can be dropped together with its two kernel_args.
+"vmm-present" = 1
+# AppleImage4 matches on /defaults, not /chosen (see the evb10 device record), so the security state it
+# consults before reading a nonce slot has to be here. Values as in the community's working QEMU reference.
+certificate-production-status = 0
+effective-production-status-ap = 0
+certificate-security-mode = 1
+effective-security-mode-sep = 1
+"kern.maxvnodes" = 0x8000
+
+[adt.product.string]
+product-name = "MacBook Pro (14-inch PROLED XDR Display)"
+product-description = "MacBook Pro (14-inch PROLED XDR Display)"
+product-soc-name = "Qualcomm Snapdragon 8s Gen 3"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+unique-model = "K114cAP"
+partition-style = "macOS"
+compatible-device-fallback = "Mac17,7"
+compatible-app-variant = "MacFamily20,1"
+app-macho-architecture = "arm64"
+artwork-device-idiom = "mac"
+artwork-display-gamut = "sRGB"
+ideal-screen-colorspace = "P3A"
+artwork-dynamic-displaymode = "0"
+framebuffer-identifier = "0"
+chrome-identifier = "0"
+graphics-featureset-class = "APPLE10"
+graphics-featureset-fallbacks = "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+mobiledevice-min-ver = "1857"
+
+[adt.product.u32]
+thin-bezel = 1
+udid-version = 2
+artwork-scale-factor = 2
+artwork-device-subtype = 1986
+allow-32bit-apps = 1
+oled-display = 1
+has-round-cornered-mac-display = 1
+partially-occluded-display = 1
+supports-burnin-mitigation = 1
+display-mirroring = 1
+sandman-support = 1
+lockdown-certtype = 1
+has-virtualization = 1
+upgradeable-memory = 0
+single-stage-boot = 1
+dual-iboot-support = 1
+atomic-firmware-update-support = 1
+ptp-large-files = 1
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+# The panic log's top-level `pram` node is NOT configured here: [payload.adt] panic_region writes it
+# (devicetree.py) and [adt.pram] is refused, so there is one number pair and not two.
+#
+# Round B26b (2026-11-04) had it here, as
+#   # [adt.pram.bytes]
+#   # reg = "000080ff000000000000380000000000"      # 0xFF800000, 0x380000
+# and disabled it again: publishing it hung the boot before the kernel printed a single line, with the
+# panel left on the loader's hand-off frame. 0xFF800000 is not DRAM to hand to an OS -- it is the
+# llcc_lpi_region reservation of the UEFI memory map (MemoryMapLib.c: {"llcc_lpi_region@ff800000",
+# 0xFF800000, 0x00380000, AddMem, MEM_RES, UNCACHEABLE, ...}) -- and PE_create_console() maps and
+# bzeroes the region before the video console exists, so a fault or a stall there is completely silent.
+# The region in use now, 0x9FFE00000, is the tail of the managed DRAM run instead. What that old attempt
+# proves is that this code path can stop the boot, not that this address does: the panel line
+# "PREVIOUS XNU LOG (pram=0 size=0)" is the evidence that the node was never found at all since.
+#
+# gmu-memory is inert until the GPU stage adopts the pool, so it goes with the ADT above to keep the
+# shipped ADT byte-for-byte the one that booted.
+[adt.gmu-memory.bytes]
+reg = "000000c8000000000000000200000000"

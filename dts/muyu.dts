@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Xiaomi Pad 7 Pro (muyu, SM8635 cliffs, Adreno 735, 12 GiB RAM):
+// board memory, CPUs and hand-off nodes for the common UniXNU ADT generator.
+// Shared SoC controllers come from UniXNU-sm7675-common (sm7675.dtsi).
+/dts-v1/;
+/include/ "sm7675.dtsi"
+
+/ {
+    compatible = "xiaomi,muyu", "qcom,cliffsp";
+    model = "Xiaomi Pad 7 Pro";
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn6750-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3000000>;
+        status = "okay";
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        // Low 2 GiB DRAM bank (0x80000000-0x100000000), matching UniXNU-sheng/uke so
+        // DarwinBoot@r16-uke dynamically sizes the high-bank window (6 GiB on 12 GB muyu)
+        // and adopts outside low-bank ranges cleanly.
+        reg = <0x00000000 0x80000000 0x00000000 0x80000000>;
+    };
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        timebase-frequency = <19200000>;
+        // Eight Kryo cores at Affinity1 0x000..0x700 (3x A520 E + 4x A720 + 1x X4 P).
+        cpu0: cpu@0   { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x000>; };
+        cpu1: cpu@100 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x100>; };
+        cpu2: cpu@200 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x200>; };
+        cpu3: cpu@300 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x300>; };
+        cpu4: cpu@400 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x400>; };
+        cpu5: cpu@500 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x500>; };
+        cpu6: cpu@600 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x600>; };
+        cpu7: cpu@700 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x700>; };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    // Wi-Fi identity for macOS wifid (muyu carries WCN7850 / kiwi_v2 on PCIe0).
+    wlan {
+        compatible = "qcom,wcn7850";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+};
+
+// AMP/Edge E/P split matching stock muyu DT frequency domains (0..2 E, 3..7 P).
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
