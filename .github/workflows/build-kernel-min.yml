@@ -175,6 +175,7 @@ jobs:
         with:
           path: UniXNU-uke/drivers/Ath12kWifi/deps
           key: ath12k-deps-v1-${{ hashFiles('UniXNU-uke/drivers/Ath12kWifi/tools/source-lock.json') }}
+          save-always: true
 
       - name: Fetch and preflight Ath12kWifi and QcaBluetooth locked sources
         run: |

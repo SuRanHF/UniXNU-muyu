@@ -462,16 +462,15 @@ int powerOn() {
     printf("[bluetooth] SW_CTRL=%u (low=%u)\n", (bt.tlmm.va[(kSwCtrl*4096+4)/4]&1u), swLow);
     pin(40,1u<<2);pin(41,(1u<<2)|1u);pin(42,(1u<<2)|3u);pin(43,1u<<2);
     disarmRxWake();
-    bt.geni.skip_rx_break=true;
     e=qbt_geni_start(&bt.geni);if(e)return e;
     bt.initializing=true;
     qbt_geni_set_flow(&bt.geni,true);
     native_bluetooth_stats[14]=6;
     const uint32_t ios=urd(nullptr,kGeniIos);
     // Kick one ROM query if the UART sees deasserted CTS. Keep RX ready.
-    // qbt_boot_controller restores normal CTS when it changes to 3 Mbaud.
+    // qbt_boot_soc restores normal flow control when it changes to 3 Mbaud.
     const bool kickRom=(ios&kGeniCtsHigh)!=0;
-    if(kickRom)qbt_geni_set_tx_cts(&bt.geni,false);
+    if(kickRom)qbt_geni_set_flow(&bt.geni,false);
     native_bluetooth_boot_state[0]=linePins();
     native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     if(bt.log>=2) {
@@ -482,9 +481,9 @@ int powerOn() {
                bt.tlmm.va[kBtEnable*4096/4], bt.tlmm.va[(kBtEnable*4096+4)/4]);
     }
     const qbt_geni_stats before=bt.geni.stats;
-    e=qbt_boot_controller(bt.core,QBT_CONTROLLER_WCN6750,3000000,bt.address);
+    e=qbt_boot_soc(bt.core,QBT_SOC_WCN7850,3000000,bt.address);
     bt.initializing=false;
-    if(kickRom && e && bt.geni.state==QBT_GENI_RUN)qbt_geni_set_tx_cts(&bt.geni,true);
+    if(kickRom && e && bt.geni.state==QBT_GENI_RUN)qbt_geni_set_flow(&bt.geni,true);
     if(bt.log>=2 || e) {
         static const uint32_t regs[]={0x40,0x610,0x640,0xc40,0xd40,0x800,0xd54};
         native_bluetooth_boot_state[2]=linePins();
