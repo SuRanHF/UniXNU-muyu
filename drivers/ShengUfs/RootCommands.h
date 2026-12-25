@@ -570,6 +570,9 @@ static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
 // qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
 static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
+  if (__atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE) && lun == 0) {
+    return usbRootRead4k (lba, blocks, dst);
+  }
   if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
     return kIOReturnBadArgument;
   }

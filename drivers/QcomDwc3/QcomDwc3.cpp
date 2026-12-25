@@ -1271,9 +1271,14 @@ void cableChanged(int lane = -1) {
         }
     }
 #ifdef QCOM_DWC3_UKE_USB2
-    // USB input voltage alone never authorizes entering xHCI mode.
-    if (!gUcsi.status_valid) role = kRoleDevice;
-    const uint32_t generation = gUcsi.connection_generation;
+    // USB input voltage alone never authorizes entering xHCI mode unless usb-host=N forced host mode.
+    if (gForceHost) {
+        role = kRoleHost;
+        if (lane < 0) lane = gUkeProgrammedLane >= 0 ? gUkeProgrammedLane : 0;
+    } else if (!gUcsi.status_valid) {
+        role = kRoleDevice;
+    }
+    const uint32_t generation = gUcsi.connection_generation + (gForceHost ? 1u : 0u);
     __atomic_store_n(&gUkeReportedRole, (static_cast<uint64_t>(generation) << 32) |
                      (static_cast<uint32_t>(lane + 1) << 8) | (role + 1u), __ATOMIC_RELEASE);
     wantRole(role, generation);
@@ -1997,6 +2002,8 @@ extern "C" void qcom_dwc3_publish(void) {
         native_usb_stats[20] = (uint32_t)controller->cable(true);
         if (uke_usb_otg_enabled()) {
             thread_t thread = nullptr;
+            unsigned forced = 0;
+            PE_parse_boot_argn("usb-host", &forced, sizeof forced);
             IOLock *lock = IOLockAlloc();
             if (lock && mapRegion(gGlobals, kAppleWindow, 0x1000) && mapRegion(gXhciRegs, kCore, 0x8000)) {
                 gRoleApplied = gRoleWanted = kRoleDevice;
@@ -2004,6 +2011,13 @@ extern "C" void qcom_dwc3_publish(void) {
                 if (kernel_thread_start(roleThread, nullptr, &thread) == KERN_SUCCESS) {
                     thread_deallocate(thread);
                     wantRole(kRoleDevice);
+                    if (forced) {
+                        thread_t fthread = nullptr;
+                        if (kernel_thread_start(forceHostThread, reinterpret_cast<void *>((uintptr_t)forced), &fthread) == KERN_SUCCESS) {
+                            thread_deallocate(fthread);
+                            printf("[usb otg] usb-host=%u armed (forced xHCI host mode)\n", forced);
+                        }
+                    }
                 } else {
                     // A PMIC callback may already hold a reference to this lock.
                     __atomic_store_n(&gRoleLock, nullptr, __ATOMIC_RELEASE);

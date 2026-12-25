@@ -804,38 +804,36 @@ if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').
     extra_objects.append(BATT_OUT / 'AdspFirmware.o')
     print('ADSP+Battery+PMIC-GLINK: compiled Sm7675 remoteproc, AdspProbe, ShengBattery, ShengBattmgr, AdspFirmware')
 
-# SM7675 WCN6750 / WPSS / ath11k Wi-Fi (reads WPSS/regdb/bdf firmware from modem_a over UFS).
-qmi_module = ROOT / 'drivers/Ath12kWifi'
-if (KITS / 'WifiProbe.cpp').is_file() and (qmi_module / 'tools/stage-wcn6750-qmi.py').is_file():
-    WIFI_OUT = OUT / 'wcn6750-wifi'
+# Xiaomi Pad 7 Pro (muyu, SM8635 cliffs) WCN7850 PCIe0 + MHI + ath12k Wi-Fi 7.
+# Note: WifiFirmware.c is compiled into libShengUfs.a by build-sheng-source-storage.py,
+# and WcnPower.cpp is compiled into libQcaBluetooth.a by build-qca-bluetooth.py.
+wifi_module = ROOT / 'drivers/Ath12kWifi'
+if (KITS / 'WifiProbe.cpp').is_file() and (ROOT / 'scripts/build-ath12k-wifi.py').is_file():
+    WIFI_OUT = OUT / 'wcn7850-wifi'
     WIFI_OUT.mkdir(exist_ok=True)
-    wifi_inc = ('-I', str(remoteproc), '-I', str(KITS), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(qmi_module / 'include'))
-    compile_cpp(KITS / 'WifiAth11k.cpp', WIFI_OUT / 'WifiAth11k.o', wifi_inc)
+    wifi_inc = ('-I', str(KITS), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(wifi_module / 'include'))
     compile_cpp(KITS / 'WifiProbe.cpp', WIFI_OUT / 'WifiProbe.o', wifi_inc)
     compile_cpp(KITS / 'WifiNet.cpp', WIFI_OUT / 'WifiNet.o', wifi_inc)
     wifi_net_late = WIFI_OUT / 'WifiNet.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
          WIFI_OUT / 'WifiNet.o', wifi_net_late])
-    extra_objects += [WIFI_OUT / 'WifiAth11k.o', WIFI_OUT / 'WifiProbe.o', wifi_net_late]
+    extra_objects += [WIFI_OUT / 'WifiProbe.o', wifi_net_late]
     if (KITS / 'WifiAwdl.cpp').is_file():
         compile_cpp(KITS / 'WifiAwdl.cpp', WIFI_OUT / 'WifiAwdl.o', wifi_inc)
         extra_objects.append(WIFI_OUT / 'WifiAwdl.o')
-    for stem in ('WifiQrtr', 'WifiQmiSupport'):
-        compile_c(KITS / (stem + '.c'), WIFI_OUT / (stem + '.o'), wifi_inc, record='bsd/DEVELOPMENT/kern_exec.o.json')
-        extra_objects.append(WIFI_OUT / (stem + '.o'))
-    ath11k_output = OUT / 'ath11k-wifi'
-    ath11k_lines = run(['python3', str(ROOT / 'scripts/build-ath11k-wifi.py'), str(qmi_module), str(ath11k_output), '--target', TRIPLE], text=True)
-    ath11k_objects = [Path(line[4:]) for line in ath11k_lines.splitlines() if line.startswith('OBJ ')]
-    if not ath11k_objects:
-        ath11k_objects = sorted(ath11k_output.glob('*.o'))
-    require(len(ath11k_objects) > 90, f'ath11k stack objects present ({len(ath11k_objects)})')
-    qmi_output = OUT / 'wcn6750-qmi'
-    qmi_lines = run(['python3', str(ROOT / 'scripts/build-wcn6750-qmi.py'), str(qmi_module), str(qmi_output), '--target', TRIPLE], text=True)
-    qmi_objects = [Path(line[4:]) for line in qmi_lines.splitlines() if line.startswith('OBJ ')]
-    require(len(qmi_objects) == 2, f'Both WCN6750 QMI objects present ({len(qmi_objects)})')
-    extra_objects += qmi_objects + ath11k_objects
-    print(f'WiFi(WCN6750/ath11k): compiled WifiProbe, WifiAth11k, WifiNet, {len(ath11k_objects)} ath11k + {len(qmi_objects)} QMI objects')
+    for stem in ('MhiBoot', 'WifiMuyuStubs'):
+        if (KITS / (stem + '.c')).is_file():
+            compile_c(KITS / (stem + '.c'), WIFI_OUT / (stem + '.o'), wifi_inc)
+            extra_objects.append(WIFI_OUT / (stem + '.o'))
+    ath12k_output = OUT / 'ath12k-wifi'
+    ath12k_lines = run(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_module), str(ath12k_output), '--target', TRIPLE], text=True)
+    ath12k_objects = [Path(line[4:]) for line in ath12k_lines.splitlines() if line.startswith('OBJ ')]
+    if not ath12k_objects:
+        ath12k_objects = sorted(ath12k_output.glob('*.o'))
+    require(len(ath12k_objects) > 90, f'ath12k stack objects present ({len(ath12k_objects)})')
+    extra_objects += ath12k_objects
+    print(f'WiFi(WCN7850/ath12k): compiled WifiProbe, WifiNet, MhiBoot, WifiMuyuStubs, {len(ath12k_objects)} ath12k objects')
 
 # SM7675 WCN6750 Bluetooth (QcaBluetooth@a84d7d3 + UkeBluetoothClock + BluetoothProbe + BluetoothFirmware).
 bt_module = ROOT / 'drivers/QcaBluetooth'

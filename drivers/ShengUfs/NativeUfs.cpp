@@ -76,7 +76,12 @@ volatile uint32_t native_ufs_hce = 0;
 volatile uint32_t native_ufs_utrl_ready = 0;
 volatile uint32_t native_ufs_uic_status = 0;
 volatile uint32_t native_ufs_uic_result = 0;
+int muyu_usb_cdev_open (dev_t dev);
+int muyu_usb_cdev_read (dev_t dev, uint64_t byteOffset, uint32_t bytes, void *dst);
+void muyu_usb_cdev_close (dev_t dev);
 }
+
+struct RootLayout;
 
 class NativeUfs : public IOService {
   OSDeclareDefaultStructors (NativeUfs)
@@ -88,8 +93,10 @@ class NativeUfs : public IOService {
   void inspectSmmu (void);
   void inspectContextBanks (void);
   bool startRoot (IOService *provider);
+  bool publishLayout (RootLayout *layout, IOService *provider, bool alreadyStarted);
   static bool waitSet (uintptr_t base, unsigned offset, uint32_t mask, unsigned loops);
 public:
+  bool startUsbRootLayout (RootLayout *layout) { return publishLayout (layout, nullptr, true); }
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
@@ -1029,6 +1036,25 @@ static void hostWrite (unsigned offset, uint32_t value)
 
 #include "RootQueue.h"
 
+// External USB-C SSD read-only SHNGROOT transport (usb-root=1, zero internal UFS MMIO).
+static volatile bool gUsbRootReady = false;
+static dev_t gUsbRootDev = NODEV;
+static uint64_t gUsbRootBytes = 0;
+
+static IOReturn usbRootRead4k (uint64_t lba, uint32_t blocks, void *dst)
+{
+  if (!__atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE) || !dst || !blocks) {
+    return kIOReturnBadArgument;
+  }
+  const uint64_t byteOffset = lba * 4096ULL;
+  const uint64_t byteLen = static_cast<uint64_t> (blocks) * 4096ULL;
+  if (byteLen > UINT32_MAX || byteOffset > gUsbRootBytes || byteLen > gUsbRootBytes - byteOffset) {
+    return kIOReturnBadArgument;
+  }
+  const int err = muyu_usb_cdev_read (gUsbRootDev, byteOffset, static_cast<uint32_t> (byteLen), dst);
+  return err == 0 ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 // Completion interrupt and UFSHCI 4.0 MCQ hooks of RootCommands.h; defined after it.
 static uint32_t hostCompletionCount (unsigned slot);
 static bool hostInterruptMode (void);
@@ -1685,6 +1711,133 @@ static void enableUfsMcq (bool wide)
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
 // `why` receives a short reason on failure.
+// Configure the WLAN apps-smmu@15000000 Stage-1 bank (SID 0x1400/0x1401, 48 MiB DMA pool at 0xb0000000)
+// without touching any UFS controller register, so WCN7850 PCIe0 Wi-Fi 7 works in both UFS and usb-root=1 modes.
+static void setupWlanSmmu (unsigned excludeBank)
+{
+  static bool configured = false;
+  if (configured) return;
+  uint32_t wifi = 0;
+  PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi));
+  if (wifi < 2) return;
+  configured = true;
+  static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
+  uint32_t extraReport[3] = { 0, 0, 0 };
+  constexpr uint32_t kWlanSid = 0x1400, kWlanSidMask = 1;
+  constexpr uint32_t kSmrValid = 1U << 31;
+  constexpr uint32_t kWlanSmr = kSmrValid | (kWlanSidMask << 16) | kWlanSid;
+  smmuBypassStream (kWlanSid + 1, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
+  const uintptr_t smmuBase = extraMap->getVirtualAddress ();
+  const unsigned slot = extraReport[0] & 0xffff;
+  const unsigned bank = extraReport[0] >> 16;
+  const unsigned groups = read32 (smmuBase, 0x20) & 0xff;
+  const uint32_t oldSmr = read32 (smmuBase, 0x800 + 4 * slot);
+  bool safe = oldSmr == (kSmrValid | (kWlanSid + 1)) && bank != excludeBank;
+  for (unsigned i = 0; safe && i < groups; ++i) {
+    if (i == slot) continue;
+    const uint32_t smr = read32 (smmuBase, 0x800 + 4 * i);
+    const uint32_t mask = (smr >> 16) & 0x7fff;
+    if ((smr & kSmrValid) && !((smr ^ kWlanSid) & 0x7fff & ~(mask | kWlanSidMask)))
+      safe = false;
+  }
+  constexpr uint32_t kExtraIova = 0xb0000000U, kExtraBlocks = 24, kBlock = 2U << 20;
+  constexpr uint32_t kMsiIova = 0x13000000U, kMsiPa = 0x17000000U, kMsiDoorbell = 0x17110040U;
+  constexpr uint32_t kPage = 4096, kTableBytes = 3 * kPage;
+  const IOOptionBits options = static_cast<IOOptionBits> (kIODirectionInOut) |
+    static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits> (kIOMemoryMapperNone);
+  IOBufferMemoryDescriptor *buffer = safe ? IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task, options, (kExtraBlocks + 1) * kBlock, kBlock) : nullptr;
+  IOBufferMemoryDescriptor *tables = buffer ? IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task, options, kTableBytes, kPage) : nullptr;
+  if (tables) {
+    write32 (smmuBase, 0x800 + 4 * slot, kWlanSmr);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    safe = read32 (smmuBase, 0x800 + 4 * slot) == kWlanSmr;
+    if (!safe) {
+      write32 (smmuBase, 0x800 + 4 * slot, oldSmr);
+      __asm__ volatile ("dsb sy" ::: "memory");
+    }
+  }
+  if (tables && safe) {
+    uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ());
+    uint64_t bpa = buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+    uint64_t shift = (kBlock - (bpa & (kBlock - 1))) & (kBlock - 1);
+    bva += shift; bpa += shift;
+    bzero (buffer->getBytesNoCopy (), (kExtraBlocks + 1) * kBlock);
+    uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
+    uint64_t *msiL2 = l1 + 512;
+    uint64_t *dmaL2 = msiL2 + 512;
+    bzero (l1, kTableBytes);
+    const uint64_t tablesPa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+    l1[kMsiIova >> 30] = (tablesPa + kPage) | 3;
+    l1[kExtraIova >> 30] = (tablesPa + 2 * kPage) | 3;
+    uint32_t attr = 0;
+    PE_parse_boot_argn ("sheng-wifi-attr", &attr, sizeof (attr));
+    const uint64_t share = attr == 1 ? 0 : (3ULL << 8);
+    const uint64_t blockAttrs = (1ULL << 11) | (1ULL << 10) | share | (1ULL << 6) | 1;
+    for (uint32_t i = 0; i < kExtraBlocks; ++i)
+      dmaL2[((kExtraIova >> 21) & 511) + i] = (bpa + i * kBlock) | blockAttrs;
+    msiL2[(kMsiIova >> 21) & 511] = static_cast<uint64_t> (kMsiPa) | blockAttrs;
+    for (uint32_t off = 0; off < kTableBytes; off += 64)
+      __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<uint8_t *> (l1) + off) : "memory");
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
+    const uintptr_t cb = smmuBase + (pages + bank) * 4096;
+    write32 (cb, 0x0, 0);
+    write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
+    write32 (cb, 0x10, smmuOutputSize (smmuBase) | (7U << 15));
+    write32 (cb, 0x30, 32U | (1U << 23));
+    write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);
+    write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
+    {
+      uint32_t tested = 0, faults = 0, wrong = 0, first = 0;
+      for (uint64_t iova = kExtraIova; iova < kExtraIova + static_cast<uint64_t> (kExtraBlocks) * kBlock; iova += 4096) {
+        write32 (cb, 0x800, static_cast<uint32_t> (iova)); write32 (cb, 0x804, 0);
+        uint32_t spin = 0;
+        while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
+        if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
+        const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
+        ++tested;
+        if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<uint32_t> (bpa); native_ufs_extra_atos[7] = static_cast<uint32_t> (bpa >> 32); }
+        if (parLo & 1) { if (!faults++) first = static_cast<uint32_t> (iova); continue; }
+        const uint64_t pa = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
+        if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<uint32_t> (iova); }
+      }
+      native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
+      if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
+    }
+    uint32_t dmaWc = 0;
+    PE_parse_boot_argn ("wifi-dma-wc", &dmaWc, sizeof (dmaWc));
+    if (attr == 1 || dmaWc != 0) {
+      for (uint64_t off = 0; off < (kExtraBlocks + 1) * static_cast<uint64_t> (kBlock); off += 64)
+        __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
+      __asm__ volatile ("dsb sy" ::: "memory");
+      IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+      native_ufs_extra_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (buffer->getBytesNoCopy ())) : bva;
+      native_ufs_extra_uncached = wc != nullptr;
+    } else {
+      native_ufs_extra_va = bva;
+      native_ufs_extra_uncached = 0;
+    }
+    native_ufs_extra_bytes = kExtraBlocks * kBlock;
+    native_ufs_extra_iova = kExtraIova;
+    native_ufs_msi_iova = kMsiIova + (kMsiDoorbell - kMsiPa);
+    native_ufs_extra_stream = kSmrValid | extraReport[0];
+    printf ("MUYU WIFI: WLAN SMMU smr=%08x bank=%u dma=%08x msi=%08x tcr2=%08x atos=%u/%u/%u\n",
+            kWlanSmr, bank, kExtraIova, native_ufs_msi_iova, read32 (cb, 0x10),
+            native_ufs_extra_atos[0], native_ufs_extra_atos[1], native_ufs_extra_atos[2]);
+  } else {
+    if (tables) tables->release ();
+    if (buffer) buffer->release ();
+    printf ("MUYU WIFI: WLAN SMMU window unavailable safe=%u smr=%08x bank=%u\n",
+            unsigned (safe), oldSmr, bank);
+  }
+}
+
 static bool hostBringUp (const char **why)
 {
   if (gHost.poisoned) {
@@ -1750,141 +1903,7 @@ static bool hostBringUp (const char **why)
   if (!hostStopQueue (why)) return false;
   smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
-  // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
-  // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
-  uint32_t wifi = 0, ukeWifi = 3;   // WifiProbe defaults to mode 3 when uke-wifi is absent
-  PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi));
-  PE_parse_boot_argn ("uke-wifi", &ukeWifi, sizeof (ukeWifi));
-  if (wifi < 2 && ukeWifi >= 2) wifi = ukeWifi;   // this port names the Wi-Fi switch uke-wifi
-  if (wifi >= 2) {
-    static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
-    uint32_t extraReport[3] = { 0, 0, 0 };
-    // Reuse the verified WLAN bank, then widen its exact SID 0x1401 to the
-    // OEM DT match <0x1400 0x1>. All of this runs before the WPSS is started.
-    constexpr uint32_t kWlanSid = 0x1400, kWlanSidMask = 1;
-    constexpr uint32_t kSmrValid = 1U << 31;
-    constexpr uint32_t kWlanSmr = kSmrValid | (kWlanSidMask << 16) | kWlanSid;
-    smmuBypassStream (kWlanSid + 1, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
-    const uintptr_t smmuBase = extraMap->getVirtualAddress ();
-    const unsigned slot = extraReport[0] & 0xffff;
-    const unsigned bank = extraReport[0] >> 16;
-    const unsigned groups = read32 (smmuBase, 0x20) & 0xff;
-    const uint32_t oldSmr = read32 (smmuBase, 0x800 + 4 * slot);
-    bool safe = oldSmr == (kSmrValid | (kWlanSid + 1)) && bank != (report[0] >> 16);
-    for (unsigned i = 0; safe && i < groups; ++i) {
-      if (i == slot) continue;
-      const uint32_t smr = read32 (smmuBase, 0x800 + 4 * i);
-      const uint32_t mask = (smr >> 16) & 0x7fff;
-      if ((smr & kSmrValid) && !((smr ^ kWlanSid) & 0x7fff & ~(mask | kWlanSidMask)))
-        safe = false;
-    }
-
-    // Use the beginning of the OEM WLAN DMA pool (0xb0000000 + 256 MiB).
-    // The existing MSI doorbell translation occupies a separate 1 GiB region.
-    constexpr uint32_t kExtraIova = 0xb0000000U, kExtraBlocks = 24, kBlock = 2U << 20;
-    constexpr uint32_t kMsiIova = 0x13000000U, kMsiPa = 0x17000000U, kMsiDoorbell = 0x17110040U;
-    constexpr uint32_t kPage = 4096, kTableBytes = 3 * kPage;
-    const IOOptionBits options = static_cast<IOOptionBits> (kIODirectionInOut) |
-      static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits> (kIOMemoryMapperNone);
-    IOBufferMemoryDescriptor *buffer = safe ? IOBufferMemoryDescriptor::inTaskWithOptions (
-      kernel_task, options, (kExtraBlocks + 1) * kBlock, kBlock) : nullptr;
-    IOBufferMemoryDescriptor *tables = buffer ? IOBufferMemoryDescriptor::inTaskWithOptions (
-      kernel_task, options, kTableBytes, kPage) : nullptr;
-    if (tables) {
-      write32 (smmuBase, 0x800 + 4 * slot, kWlanSmr);
-      __asm__ volatile ("dsb sy" ::: "memory");
-      safe = read32 (smmuBase, 0x800 + 4 * slot) == kWlanSmr;
-      if (!safe) {
-        write32 (smmuBase, 0x800 + 4 * slot, oldSmr);
-        __asm__ volatile ("dsb sy" ::: "memory");
-      }
-    }
-    if (tables && safe) {
-      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ());
-      uint64_t bpa = buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-      uint64_t shift = (kBlock - (bpa & (kBlock - 1))) & (kBlock - 1);
-      bva += shift; bpa += shift;
-      bzero (buffer->getBytesNoCopy (), (kExtraBlocks + 1) * kBlock);
-      uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
-      uint64_t *msiL2 = l1 + 512;
-      uint64_t *dmaL2 = msiL2 + 512;
-      bzero (l1, kTableBytes);
-      const uint64_t tablesPa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-      l1[kMsiIova >> 30] = (tablesPa + kPage) | 3;
-      l1[kExtraIova >> 30] = (tablesPa + 2 * kPage) | 3;
-      uint32_t attr = 0;
-      PE_parse_boot_argn ("sheng-wifi-attr", &attr, sizeof (attr));
-      const uint64_t share = attr == 1 ? 0 : (3ULL << 8);
-      const uint64_t blockAttrs = (1ULL << 11) | (1ULL << 10) | share | (1ULL << 6) | 1;
-      for (uint32_t i = 0; i < kExtraBlocks; ++i)
-        dmaL2[((kExtraIova >> 21) & 511) + i] = (bpa + i * kBlock) | blockAttrs;
-      msiL2[(kMsiIova >> 21) & 511] = static_cast<uint64_t> (kMsiPa) | blockAttrs;
-      for (uint32_t off = 0; off < kTableBytes; off += 64)
-        __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<uint8_t *> (l1) + off) : "memory");
-      __asm__ volatile ("dsb sy" ::: "memory");
-      const unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
-      const uintptr_t cb = smmuBase + (pages + bank) * 4096;
-      write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
-      write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
-      // Match ARM SMMU's AArch64 TCR2 encoding and dpuEnable above.
-      // SEP_UPSTREAM accepts zero-extended WLAN IOVAs with bit 31 set.
-      write32 (cb, 0x10, smmuOutputSize (smmuBase) | (7U << 15)); // PASIZE (IDR2 OAS), SEP_UPSTREAM
-      write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
-      write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
-      write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
-      __asm__ volatile ("dsb sy" ::: "memory");
-      write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
-      __asm__ volatile ("dsb sy; isb" ::: "memory");
-      gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
-      // Ask the context bank to translate every page of the window (stage 1, privileged read): count the pages that fault or land elsewhere than the table says.
-      {
-        uint32_t tested = 0, faults = 0, wrong = 0, first = 0;
-        for (uint64_t iova = kExtraIova; iova < kExtraIova + static_cast<uint64_t> (kExtraBlocks) * kBlock; iova += 4096) {
-          write32 (cb, 0x800, static_cast<uint32_t> (iova)); write32 (cb, 0x804, 0);
-          uint32_t spin = 0;
-          while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
-          if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
-          const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
-          ++tested;
-          if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<uint32_t> (bpa); native_ufs_extra_atos[7] = static_cast<uint32_t> (bpa >> 32); }
-          if (parLo & 1) { if (!faults++) first = static_cast<uint32_t> (iova); continue; }
-          const uint64_t pa = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
-          if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<uint32_t> (iova); }
-        }
-        native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
-        if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
-      }
-      // SM7675 icnss2 (qcom,wcn6750) is hardware dma-coherent in factory DT, and the Stage-1 L2 table above maps
-      // the window write-back inner-shareable (MAIR=0xff, SH=3) when sheng-wifi-attr!=1, matching the kernel's
-      // normal cached mapping (bva). Passing wifi-dma-wc=1 or sheng-wifi-attr=1 restores the write-combine
-      // uncached mapping after cleaning/invalidating the cached lines once (aligned with upstream ShengUfs#15).
-      uint32_t dmaWc = 0;
-      PE_parse_boot_argn ("wifi-dma-wc", &dmaWc, sizeof (dmaWc));
-      if (attr == 1 || dmaWc != 0) {
-        for (uint64_t off = 0; off < (kExtraBlocks + 1) * static_cast<uint64_t> (kBlock); off += 64)
-          __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
-        __asm__ volatile ("dsb sy" ::: "memory");
-        IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-        native_ufs_extra_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (buffer->getBytesNoCopy ())) : bva;
-        native_ufs_extra_uncached = wc != nullptr;
-      } else {
-        native_ufs_extra_va = bva;
-        native_ufs_extra_uncached = 0;
-      }
-      native_ufs_extra_bytes = kExtraBlocks * kBlock;
-      native_ufs_extra_iova = kExtraIova;
-      native_ufs_msi_iova = kMsiIova + (kMsiDoorbell - kMsiPa);
-      native_ufs_extra_stream = kSmrValid | extraReport[0];
-      printf ("UKE WIFI: WLAN SMMU smr=%08x bank=%u dma=%08x msi=%08x tcr2=%08x atos=%u/%u/%u\n",
-              kWlanSmr, bank, kExtraIova, native_ufs_msi_iova, read32 (cb, 0x10),
-              native_ufs_extra_atos[0], native_ufs_extra_atos[1], native_ufs_extra_atos[2]);
-    } else {
-      if (tables) tables->release ();
-      if (buffer) buffer->release ();
-      printf ("UKE WIFI: WLAN SMMU window unavailable safe=%u smr=%08x bank=%u\n",
-              unsigned (safe), oldSmr, bank);
-    }
-  }
+  setupWlanSmmu (report[0] >> 16);
   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
   // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
   uint32_t dpu = 0, scanout = 0;
@@ -3470,20 +3489,165 @@ static void mediaReportThread (void *, wait_result_t)
   panic ("%s", gMediaReport);
 }
 
+static const char *rootPartitionName (char buf[36])
+{
+  bzero (buf, 36);
+  if (PE_parse_boot_argn ("muyu-root-partition", buf, 35) && buf[0]) {
+    buf[35] = 0;
+    return buf;
+  }
+  return "userdata";
+}
+
+// Background scanner for usb-root=1 (zero-destructive external USB-C SSD root):
+// waits for an external USB/SCSI IOMedia (whole disk or GPT partition) carrying a valid
+// SHNGROOT v2 manifest at offset 0, routes LUN 0 reads to it via cdevsw, and publishes
+// the exact same owner-verified NativeUfsBlock windows without touching internal UFS.
+static void usbRootThread (void *arg, wait_result_t)
+{
+  NativeUfs *owner = static_cast<NativeUfs *> (arg);
+  unsigned mode = 1;
+  PE_parse_boot_argn ("usb-root", &mode, sizeof (mode));
+  dev_t skipped[64] = {};
+  unsigned skippedCount = 0;
+  printf ("NativeUfs: usb-root=%u scanner started (internal UFS untouched)\n", mode);
+  for (unsigned tick = 0; tick < 480; ++tick) {
+    OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+    OSIterator *iterator = matching ? IOService::getMatchingServices (matching) : nullptr;
+    OSSafeReleaseNULL (matching);
+    bool found = false;
+    while (iterator && !found) {
+      IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
+      if (!media) break;
+      OSNumber *sizeObj = OSDynamicCast (OSNumber, media->getProperty ("Size"));
+      OSNumber *majObj = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
+      OSNumber *minObj = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
+      OSString *bsdObj = OSDynamicCast (OSString, media->getProperty (kIOBSDNameKey));
+      if (!sizeObj || !majObj || !minObj) continue;
+      const uint64_t mediaBytes = sizeObj->unsigned64BitValue ();
+      if (mediaBytes < (1ULL << 30)) continue;
+      const dev_t dev = static_cast<dev_t> (makedev (majObj->unsigned32BitValue (), minObj->unsigned32BitValue ()));
+      bool seen = false;
+      for (unsigned k = 0; k < skippedCount; ++k) {
+        if (skipped[k] == dev) { seen = true; break; }
+      }
+      if (seen) continue;
+      bool isInternalNative = false, isUsbOrScsi = false;
+      if (IORegistryIterator *parents = IORegistryIterator::iterateOver (
+            media, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents)) {
+        while (OSObject *p = parents->getNextObject ()) {
+          const char *cls = p->getMetaClass () ? p->getMetaClass ()->getClassName () : "";
+          if (!strcmp (cls, "NativeUfsBlock") || !strcmp (cls, "NativeUfs") || !strcmp (cls, "NativeRamBlock")) {
+            isInternalNative = true;
+            break;
+          }
+          if (contains (cls, strlen (cls), "USB") || contains (cls, strlen (cls), "SCSI")) {
+            isUsbOrScsi = true;
+          }
+        }
+        parents->release ();
+      }
+      if (isInternalNative || (mode == 1 && !isUsbOrScsi)) continue;
+      const char *bsdName = bsdObj ? bsdObj->getCStringNoCopy () : "?";
+      const int openErr = muyu_usb_cdev_open (dev);
+      if (openErr != 0) {
+        if (tick % 20 == 0) printf ("NativeUfs: usb-root probe /dev/%s open err=%d\n", bsdName, openErr);
+        continue;
+      }
+      const int readErr = muyu_usb_cdev_read (dev, 0, 4096, gScratch);
+      if (readErr != 0) {
+        printf ("NativeUfs: usb-root probe /dev/%s read err=%d\n", bsdName, readErr);
+        muyu_usb_cdev_close (dev);
+        continue;
+      }
+      const uint32_t m0 = le32 (gScratch), m1 = le32 (gScratch + 4);
+      if (m0 != 0x474e4853U || m1 != 0x544f4f52U) {
+        printf ("NativeUfs: usb-root skip /dev/%s (%llu MiB, magic %08x %08x)\n",
+                bsdName, static_cast<unsigned long long> (mediaBytes >> 20), m0, m1);
+        muyu_usb_cdev_close (dev);
+        if (skippedCount < 64) skipped[skippedCount++] = dev;
+        continue;
+      }
+      RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+      if (!layout) {
+        muyu_usb_cdev_close (dev);
+        break;
+      }
+      bzero (layout, sizeof (*layout));
+      layout->userdataFirst = 0;
+      layout->userdataLast = (mediaBytes / 4096ULL) - 1;
+      parseRootManifest (layout, mediaBytes);
+      if (layout->manifestStatus != 0) {
+        printf ("NativeUfs: usb-root /dev/%s invalid SHNGROOT status=%u\n", bsdName, layout->manifestStatus);
+        IOFree (layout, sizeof (RootLayout));
+        muyu_usb_cdev_close (dev);
+        if (skippedCount < 64) skipped[skippedCount++] = dev;
+        continue;
+      }
+      printf ("NativeUfs: usb-root matched /dev/%s (%llu MiB, windows=%u, objects=%u)\n",
+              bsdName, static_cast<unsigned long long> (mediaBytes >> 20), layout->windows, layout->objects);
+      gUsbRootDev = dev;
+      gUsbRootBytes = mediaBytes;
+      __atomic_store_n (&gUsbRootReady, true, __ATOMIC_RELEASE);
+      native_ufs_root_step = 3;
+      if (!owner->startUsbRootLayout (layout)) {
+        __atomic_store_n (&gUsbRootReady, false, __ATOMIC_RELEASE);
+        gUsbRootDev = NODEV;
+        gUsbRootBytes = 0;
+        muyu_usb_cdev_close (dev);
+        printf ("NativeUfs: usb-root publication failed on /dev/%s\n", bsdName);
+      } else {
+        found = true;
+      }
+    }
+    OSSafeReleaseNULL (iterator);
+    if (found) {
+      owner->release ();
+      thread_terminate (current_thread ());
+      return;
+    }
+    if (tick && tick % 40 == 0) {
+      printf ("NativeUfs: usb-root still waiting for external USB-C SHNGROOT media (%u s)\n", tick / 4);
+    }
+    IOSleep (250);
+  }
+  printf ("NativeUfs: usb-root timed out after 120 s (no SHNGROOT media found)\n");
+  owner->release ();
+  thread_terminate (current_thread ());
+}
+
 bool NativeUfs::start (IOService *provider)
 {
-  unsigned probe = 0, rootMode = 0;
+  unsigned probe = 0, rootMode = 0, usbRoot = 0;
   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
+  PE_parse_boot_argn ("usb-root", &usbRoot, sizeof (usbRoot));
   native_ufs_probe_requested = probe != 0;
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
-  if ((!probe && !rootMode) || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
+  if ((!probe && !rootMode && !usbRoot) || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
     return false;
   }
   unsigned diagnostic = 0;
   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
   gRootDiagnosticEnabled = diagnostic == 1;
+  if (!probe && !rootMode && usbRoot) {
+    setupWlanSmmu (0xffffffffU);
+    if (!IOService::start (provider)) {
+      rootDiagnosticFailure ("usb-root IOService start failed");
+      return false;
+    }
+    thread_t thread = nullptr;
+    this->retain ();
+    if (kernel_thread_start (usbRootThread, this, &thread) != KERN_SUCCESS) {
+      this->release ();
+      IOService::stop (provider);
+      rootDiagnosticFailure ("usb-root thread creation failed");
+      return false;
+    }
+    thread_deallocate (thread);
+    return true;
+  }
   if (probe == 2) {
     inspect ();
   }
@@ -3506,7 +3670,8 @@ bool NativeUfs::start (IOService *provider)
       panic ("NATIVE_UFS root check: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why)) {
+    char partName[36];
+    if (!layout || !findRootLayout (layout, &why, rootPartitionName (partName))) {
       panic ("NATIVE_UFS root check: %s", why);
     }
     panic ("NATIVE_UFS root check\n"
@@ -3524,7 +3689,8 @@ bool NativeUfs::start (IOService *provider)
       panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why)) {
+    char partName[36];
+    if (!layout || !findRootLayout (layout, &why, rootPartitionName (partName))) {
       panic ("NATIVE_UFS root windows: %s", why);
     }
     uint32_t sig[4][2] = {};
@@ -3601,22 +3767,33 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   native_ufs_root_step = 2;
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why)) {
+  char partName[36];
+  const char *selectedPart = rootPartitionName (partName);
+  if (!layout || !findRootLayout (layout, &why, selectedPart)) {
     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
-    IOLog ("NativeUfs: root layout failed: %s\n", why);
+    IOLog ("NativeUfs: root layout failed (%s): %s\n", selectedPart, why);
     if (layout) IOFree (layout, sizeof (RootLayout));
     return false;
   }
   native_ufs_root_step = 3;
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
-           layout->manifestStatus, layout->magic0, layout->magic1);
+    IOLog ("NativeUfs: no valid root manifest in %s (status %u, magic %08x %08x)\n",
+           selectedPart, layout->manifestStatus, layout->magic0, layout->magic1);
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
-                     layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+  return publishLayout (layout, provider, false);
+}
+
+bool NativeUfs::publishLayout (RootLayout *layout, IOService *provider, bool alreadyStarted)
+{
+  if (!__atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE)) {
+    gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
+                       layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+  } else {
+    gStoreGeometry = {};
+  }
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;
@@ -3627,7 +3804,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  if (!IOService::start (provider)) {
+  if (!alreadyStarted && !IOService::start (provider)) {
     rootDiagnosticFailure ("root IOService start failed");
     IOFree (layout, sizeof (RootLayout));
     return false;
@@ -3694,7 +3871,7 @@ bool NativeUfs::startRoot (IOService *provider)
       result.phase == UfsRootPhase::Schedule ? kIOReturnNoResources : kIOReturnError;
     IOLog ("NativeUfs: root preparation failed phase=%u window=%u; nothing published\n",
            static_cast<unsigned> (result.phase), result.index);
-    IOService::stop (provider);
+    if (!alreadyStarted && provider) IOService::stop (provider);
     rootDiagnosticFailure (result.phase == UfsRootPhase::Schedule ? "root publisher thread creation failed" :
                           result.phase == UfsRootPhase::Identity ? "signed window identities rejected" :
                           "root window preparation failed");

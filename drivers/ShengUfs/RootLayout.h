@@ -70,101 +70,8 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
-static bool findRootLayout (RootLayout *layout, const char **why)
+static void parseRootManifest (RootLayout *layout, uint64_t partitionBytes)
 {
-  gRootDiagnostic.stage = "GPT header";
-  bzero (layout, sizeof (*layout));
-  if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
-    *why = "GPT header read";
-    return false;
-  }
-  if (le32 (gScratch) != 0x20494645U || le32 (gScratch + 4) != 0x54524150U || le32 (gScratch + 84) != 128) {
-    *why = "GPT header";
-    return false;
-  }
-  uint32_t headerBytes = le32 (gScratch + 12);
-  if (le32 (gScratch + 8) != 0x00010000 || headerBytes < 92 || headerBytes > 4096 ||
-      le32 (gScratch + 20) || le64 (gScratch + 24) != 1 ||
-      rootCrc32 (gScratch, headerBytes, true) != le32 (gScratch + 16)) {
-    *why = "GPT header CRC/revision";
-    return false;
-  }
-  uint64_t backup = le64 (gScratch + 32), first = le64 (gScratch + 40), last = le64 (gScratch + 48);
-  uint32_t entriesCrc = le32 (gScratch + 88);
-  uint64_t entriesLba = le64 (gScratch + 72);
-  uint32_t count = le32 (gScratch + 80);
-  layout->gptHeaderCrc = le32 (gScratch + 16);
-  layout->gptEntriesCrc = entriesCrc;
-  layout->gptEntriesLba = entriesLba;
-  layout->gptEntryCount = count;
-  if (entriesLba < 2 || entriesLba > 64 || !count || count > 128) {
-    *why = "GPT geometry";
-    return false;
-  }
-  uint32_t blocks = (count * 128 + 4095) / 4096;
-  // This path uses READ(10), so reject geometry beyond its actual LBA range.
-  if (first < entriesLba + blocks || last < first || backup <= last || backup > UINT32_MAX ||
-      backup - last <= blocks) {
-    *why = "GPT usable range";
-    return false;
-  }
-  gRootDiagnostic.stage = "GPT entries";
-  if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
-    *why = "GPT entries read";
-    return false;
-  }
-  if (rootCrc32 (gScratch, count * 128) != entriesCrc) {
-    *why = "GPT entries CRC";
-    return false;
-  }
-  static const char wanted[] = "userdata";
-  bool found = false;
-  for (uint32_t index = 0; index < count; index++) {
-    const uint8_t *entry = gScratch + index * 128;
-    if (!rootEntryUsed (entry)) continue;
-    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
-    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
-      *why = "GPT partition bounds";
-      return false;
-    }
-    for (uint32_t prior = 0; prior < index; ++prior) {
-      const uint8_t *other = gScratch + prior * 128;
-      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {
-        *why = "GPT partition overlap";
-        return false;
-      }
-    }
-    bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      if (found) {
-        *why = "duplicate userdata partition";
-        return false;
-      }
-      layout->userdataFirst = le64 (entry + 32);
-      layout->userdataLast = le64 (entry + 40);
-      found = true;
-    }
-  }
-  if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
-    return false;
-  }
-  gRootDiagnostic.first = layout->userdataFirst;
-  gRootDiagnostic.last = layout->userdataLast;
-  gRootDiagnostic.stage = "root manifest";
-  // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
-  if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "userdata first block read";
-    return false;
-  }
   layout->magic0 = le32 (gScratch);
   layout->magic1 = le32 (gScratch + 4);
   layout->ext4Magic = uint32_t (gScratch[1080]) | (uint32_t (gScratch[1081]) << 8);
@@ -184,7 +91,6 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       SHA256_Final (digest, &context);
       layout->manifestStatus = 3;
       if (memcmp (digest, gScratch + 4064, 32) == 0) {
-        uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
         layout->manifestStatus = 4;
         bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
         for (uint32_t index = 0; index < n && bounds; index++) {
@@ -241,5 +147,107 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   gRootDiagnostic.magic1 = layout->magic1;
   gRootDiagnostic.manifest = layout->manifestStatus;
   gRootDiagnostic.windows = layout->windows;
+}
+
+// Find the selected partition in LUN 0's primary GPT (4096-byte sectors), then read the
+// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+static bool findRootLayout (RootLayout *layout, const char **why, const char *partition = "userdata")
+{
+  gRootDiagnostic.stage = "GPT header";
+  bzero (layout, sizeof (*layout));
+  if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
+    *why = "GPT header read";
+    return false;
+  }
+  if (le32 (gScratch) != 0x20494645U || le32 (gScratch + 4) != 0x54524150U || le32 (gScratch + 84) != 128) {
+    *why = "GPT header";
+    return false;
+  }
+  uint32_t headerBytes = le32 (gScratch + 12);
+  if (le32 (gScratch + 8) != 0x00010000 || headerBytes < 92 || headerBytes > 4096 ||
+      le32 (gScratch + 20) || le64 (gScratch + 24) != 1 ||
+      rootCrc32 (gScratch, headerBytes, true) != le32 (gScratch + 16)) {
+    *why = "GPT header CRC/revision";
+    return false;
+  }
+  uint64_t backup = le64 (gScratch + 32), first = le64 (gScratch + 40), last = le64 (gScratch + 48);
+  uint32_t entriesCrc = le32 (gScratch + 88);
+  uint64_t entriesLba = le64 (gScratch + 72);
+  uint32_t count = le32 (gScratch + 80);
+  layout->gptHeaderCrc = le32 (gScratch + 16);
+  layout->gptEntriesCrc = entriesCrc;
+  layout->gptEntriesLba = entriesLba;
+  layout->gptEntryCount = count;
+  if (entriesLba < 2 || entriesLba > 64 || !count || count > 128) {
+    *why = "GPT geometry";
+    return false;
+  }
+  uint32_t blocks = (count * 128 + 4095) / 4096;
+  // This path uses READ(10), so reject geometry beyond its actual LBA range.
+  if (first < entriesLba + blocks || last < first || backup <= last || backup > UINT32_MAX ||
+      backup - last <= blocks) {
+    *why = "GPT usable range";
+    return false;
+  }
+  gRootDiagnostic.stage = "GPT entries";
+  if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
+    *why = "GPT entries read";
+    return false;
+  }
+  if (rootCrc32 (gScratch, count * 128) != entriesCrc) {
+    *why = "GPT entries CRC";
+    return false;
+  }
+  const size_t nameLength = partition ? strlen (partition) : 0;
+  if (nameLength == 0 || nameLength >= 36) {
+    *why = "invalid root partition name";
+    return false;
+  }
+  bool found = false;
+  for (uint32_t index = 0; index < count; index++) {
+    const uint8_t *entry = gScratch + index * 128;
+    if (!rootEntryUsed (entry)) continue;
+    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
+    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
+      *why = "GPT partition bounds";
+      return false;
+    }
+    for (uint32_t prior = 0; prior < index; ++prior) {
+      const uint8_t *other = gScratch + prior * 128;
+      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {
+        *why = "GPT partition overlap";
+        return false;
+      }
+    }
+    bool match = true;
+    for (size_t c = 0; c <= nameLength; c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (partition[c]) || entry[57 + 2 * c] != 0) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      if (found) {
+        *why = "duplicate root partition";
+        return false;
+      }
+      layout->userdataFirst = le64 (entry + 32);
+      layout->userdataLast = le64 (entry + 40);
+      found = true;
+    }
+  }
+  if (!found || layout->userdataLast < layout->userdataFirst) {
+    *why = "root partition missing";
+    return false;
+  }
+  gRootDiagnostic.first = layout->userdataFirst;
+  gRootDiagnostic.last = layout->userdataLast;
+  gRootDiagnostic.stage = "root manifest";
+  // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+  if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+    *why = "root partition first block read";
+    return false;
+  }
+  parseRootManifest (layout, (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL);
   return true;
 }

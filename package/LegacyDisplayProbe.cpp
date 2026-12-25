@@ -554,6 +554,7 @@ extern "C" void native_hid_input_probe(void);
 extern "C" void sheng_adsp_probe(void) __attribute__((weak_import));
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 extern "C" void uke_wpss_probe(void) __attribute__((weak_import));
+extern "C" void sheng_wifi_probe(void) __attribute__((weak_import));
 extern "C" void uke_usb_probe(void) __attribute__((weak_import));
 extern "C" void sheng_cpufreq_probe(void) __attribute__((weak_import));
 extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
@@ -651,6 +652,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_adsp_probe) sheng_adsp_probe();
     if (sheng_battery_probe) sheng_battery_probe();
     if (uke_wpss_probe) uke_wpss_probe();
+    if (sheng_wifi_probe) sheng_wifi_probe();
     if (uke_usb_probe) uke_usb_probe();
     if (sheng_thermal_probe) sheng_thermal_probe();
     if (sheng_cpufreq_probe) sheng_cpufreq_probe();

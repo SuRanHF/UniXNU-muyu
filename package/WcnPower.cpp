@@ -57,7 +57,8 @@ constexpr size_t kCmdDbSize = 0xc000u;
 uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 uint32_t le32(const uint8_t *p) { return (uint32_t)le16(p) | ((uint32_t)le16(p + 2) << 16); }
 
-bool cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *address) {
+bool cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *address,
+               uint16_t *auxOut = nullptr, unsigned *auxCount = nullptr) {
     if (!db || !name || !address || bytes < 144 || le32(db + 4) != kCmdDbMagic) return false;
     char id[8] = {0};
     for (unsigned i = 0; i < 8 && name[i]; ++i) id[i] = name[i];
@@ -65,6 +66,7 @@ bool cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *addr
         const uint8_t *slave = db + 8 + 16 * s;
         if (!le16(slave)) break;
         const size_t heads = 144u + le16(slave + 2);
+        const size_t dataBase = 144u + le16(slave + 4);
         const size_t count = le16(slave + 6);
         if (heads > bytes || count * 24 > bytes - heads) return false;
         for (size_t e = 0; e < count; ++e) {
@@ -73,6 +75,16 @@ bool cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *addr
                 uint32_t addr = le32(entry + 16);
                 if (!addr) return false;
                 *address = addr;
+                if (auxOut && auxCount) {
+                    const size_t auxOff = le16(entry + 12);
+                    const size_t auxLen = le16(entry + 14);
+                    unsigned n = 0;
+                    if (auxLen >= 2 && dataBase + auxOff + auxLen <= bytes) {
+                        for (size_t k = 0; k + 2 <= auxLen && n < 8; k += 2)
+                            auxOut[n++] = le16(db + dataBase + auxOff + k);
+                    }
+                    *auxCount = n;
+                }
                 return true;
             }
         }
@@ -153,13 +165,21 @@ struct WcnRail {
     uint32_t mv;
 };
 
-/* Five unique RPMh rails backing uke's eight bt_wcn6750 supplies (live-os4.dts:22922-22947). */
+/* Six unique RPMh rails backing Xiaomi Pad 7 Pro (muyu, SM8635 cliffs) WCN7850 PMU supplies
+ * verified verbatim against live tablet DT (cnss-kiwi@b0000000 + rpmh-regulator-*):
+ *   smpe3 (VDD/VDDAON)     940 mV (range 940..1003 mV — NEVER drive 1600 mV!)
+ *   ldob7 (VDDIO)         1800 mV
+ *   ldob5 (VDDIO1P2)      1200 mV
+ *   smpb3 (VDDDIG)         976 mV
+ *   smpb2 (VDDRFA1P2)     1316 mV
+ *   smpb1 (VDDRFA1P8)     1864 mV */
 constexpr WcnRail kUkeWcnRails[] = {
+    {"smpe3", 940},
     {"ldob7", 1800},
-    {"smpb3", 984},
-    {"smpb1", 1856},
-    {"smpb2", 1256},
-    {"smpe3", 1600},
+    {"ldob5", 1200},
+    {"smpb3", 976},
+    {"smpb2", 1316},
+    {"smpb1", 1864},
 };
 
 /* SM7675 apps RSC DRV-2 (0x17a20000, tcs-offset 0xd00, v3.2). */
@@ -328,4 +348,49 @@ extern "C" unsigned sheng_wcn_power_owners(void) {
     return owners;
 }
 /* ---- end WCN ownership state machine ---- */
+
+/* Vote the PCIe NoC BCM (SN7) active bandwidth for WCN7850 PCIe0 DMA using
+ * the same 48 KiB cliffs-safe cmd-db copy and RSC DRV-2 TCS 0 path. */
+extern "C" int muyu_wcn_pcie_noc_vote(void) {
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) return -ENOMEM;
+    Window dbw = {}, rsc = {};
+    int rc = 0;
+    if (!mapWindow(dbw, kCmdDbBase, kCmdDbSize)) { rc = -ENOMEM; goto out; }
+    for (size_t i = 0; i < kCmdDbSize; i += 4) {
+        uint32_t w = r32(dbw, (uint32_t)i);
+        memcpy(db + i, &w, 4);
+    }
+    releaseWindow(dbw);
+    if (!mapWindow(rsc, kRscBase, 0x10000)) { rc = -ENOMEM; goto out; }
+    if (((r32(rsc, 0) >> 16) & 0xffu) != 3u) { rc = -ENOTSUP; goto out; }
+    {
+        uint32_t addr = 0;
+        uint16_t aux[8] = {};
+        unsigned auxCount = 0;
+        if (!cmdDbFind(db, kCmdDbSize, "SN7", &addr, aux, &auxCount)) {
+            printf("[wcn-power] SN7 BCM not in cmd-db\n");
+            rc = -ENOENT;
+            goto out;
+        }
+        uint32_t vote = 0x400u;
+        if (auxCount >= 3 && (aux[0] | (uint32_t)aux[1] << 16) && aux[2]) {
+            const uint64_t unit = aux[0] | (uint32_t)aux[1] << 16;
+            const uint64_t kBps = 2000000ULL;
+            const uint64_t scaled = (kBps * aux[2] + 15ULL) / 16ULL;
+            const uint64_t x = (scaled * 1000ULL + unit - 1ULL) / unit;
+            vote = x < 1 ? 1u : x > 0x3fffu ? 0x3fffu : (uint32_t)x;
+        }
+        const uint32_t val = (1u << 30) | (1u << 29) | (vote << 14) | vote;
+        if (!submitTcs(rsc, 0, &addr, &val, 1)) {
+            printf("[wcn-power] SN7 BCM vote failed\n");
+            rc = -EIO;
+        }
+    }
+out:
+    releaseWindow(dbw);
+    releaseWindow(rsc);
+    IOFreeData(db, kCmdDbSize);
+    return rc;
+}
 } // namespace

@@ -183,9 +183,7 @@ jobs:
           set -x
           patch --version | head -2
           python3 UniXNU-uke/drivers/Ath12kWifi/tools/fetch-sources.py
-          python3 UniXNU-uke/drivers/Ath12kWifi/tools/prepare-ath11k.py
           bash UniXNU-uke/drivers/Ath12kWifi/tools/prepare.sh
-          python3 UniXNU-uke/drivers/Ath12kWifi/tools/stage-wcn6750-qmi.py
           python3 UniXNU-uke/drivers/QcaBluetooth/tools/prepare-linux.py
 
       - name: Verify the tools unixnu checks for
@@ -496,6 +494,8 @@ jobs:
           mkdir -p "$UKE_OUT_DIR/payload/extracted"
           MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/unixnu.toml "$UKE_OUT_DIR/payload/extracted/"
           MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.adt "$UKE_OUT_DIR/payload/extracted/"
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.lzma "$UKE_OUT_DIR/payload/extracted/" || true
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.vroot "$UKE_OUT_DIR/payload/extracted/" || true
           MTOOLS_SKIP_CHECK=1 mdir -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads/
           cat "$UKE_OUT_DIR/payload/extracted/unixnu.toml"
 

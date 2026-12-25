@@ -12,6 +12,7 @@ unsigned uke_wcn_power_owners(void);
 int sheng_wcn_power_get(unsigned radio);
 int sheng_wcn_power_put(unsigned radio);
 unsigned sheng_wcn_power_owners(void);
+int muyu_wcn_pcie_noc_vote(void);
 #ifdef __cplusplus
 }
 #endif
