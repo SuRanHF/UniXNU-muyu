@@ -81,7 +81,8 @@ while i < len(args):
         i += 1
 cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual',
-        '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+        '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+        '-I', str(ROOT / 'drivers/AdrenoMetal')]
 subprocess.run(cmd, cwd=record['directory'], check=True)
 
 raw = obj.read_bytes()
@@ -151,7 +152,7 @@ if native.exists():
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     # The header the source includes (#include "../AdrenoMetal/OriginalAcceleratorABI.h", beside the driver's own checkout).
     source_sha256={str(source.relative_to(ROOT)): sha(source),
-                   'OriginalAcceleratorABI.h': sha(source.resolve().parent.parent / 'AdrenoMetal/OriginalAcceleratorABI.h')},
+                   'OriginalAcceleratorABI.h': sha(ROOT / 'drivers/AdrenoMetal/OriginalAcceleratorABI.h')},
     archive_sha256=sha(archive), original_abi_sha256=sha(plan_path), bindings={n: hex(a) for n, a in bindings.items()},
     original_instructions_modified=False, runtime_qualified=False), indent=2) + '\n')
 print('PASS: staged AGXAccelerator builds against the audited original IOAcceleratorES imports')
