@@ -1036,6 +1036,17 @@ if (KITS / 'UkeVideoProbe.cpp').is_file() and (iris_dir / 'src/IrisCore.c').is_f
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', video_asm, '-o', video_fw_obj])
     extra_objects.append(video_fw_obj)
     print(f'Video(SM7675/QcomIris): compiled {len(iris_c)} C + 5 C++ + firmware ({video_fw.stat().st_size} B, sha256={sha(video_fw)[:16]})')
+else:
+    # Public CI builds without proprietary vpu30_2v.mbn: provide a strong no-op uke_video_probe()
+    # in the same archive as LegacyDisplayProbe.o so ld-prime emits 0 chained-fixup imports
+    # (kc_image.py rejects weak-def dynamic imports in LC_DYLD_CHAINED_FIXUPS).
+    VIDEO_STUB_OUT = OUT / 'qcom-iris-stub'
+    VIDEO_STUB_OUT.mkdir(exist_ok=True)
+    stub_src = VIDEO_STUB_OUT / 'UkeVideoStub.c'
+    stub_src.write_text('void uke_video_probe(void);\nvoid uke_video_probe(void) {}\n')
+    compile_c(stub_src, VIDEO_STUB_OUT / 'UkeVideoStub.o', ('-Oz',))
+    extra_objects.append(VIDEO_STUB_OUT / 'UkeVideoStub.o')
+    print('Video(SM7675/QcomIris): firmware absent; compiled strong no-op uke_video_probe stub')
 
 keystore_source = ROOT / 'kits/uke/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
