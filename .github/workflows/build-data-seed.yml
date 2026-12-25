@@ -66,8 +66,24 @@ jobs:
           git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
           git -C UniXNU-sm7675-common checkout -q "$sha"
 
-      - name: Host tools
-        run: brew install openssl@3 ipsw
+      - name: Host tools (prebuilt ipsw binary, zero Homebrew source compile)
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          tools="$RUNNER_TEMP/ipsw"
+          mkdir -p "$tools"
+          if [ "$ARCH" = "arm64" ]; then
+            URL="https://github.com/blacktop/ipsw/releases/download/v3.1.742/ipsw_3.1.742_macOS_arm64.tar.gz"
+          else
+            URL="https://github.com/blacktop/ipsw/releases/download/v3.1.742/ipsw_3.1.742_macOS_x86_64.tar.gz"
+          fi
+          curl -fsSL --retry 3 --output "$tools/ipsw.tar.gz" "$URL"
+          tar -xzf "$tools/ipsw.tar.gz" -C "$tools" ipsw
+          chmod +x "$tools/ipsw"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/ipsw" version
+          which openssl || true
+          openssl version || true
 
       - name: Fetch the macOS 27.3 OS and trustcache members
         working-directory: UniXNU
