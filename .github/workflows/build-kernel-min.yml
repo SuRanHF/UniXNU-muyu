@@ -161,12 +161,13 @@ jobs:
         run: |
           set -x
           for attempt in 1 2 3; do
-            if brew install cmake ninja unifdef llvm mtools dtc gpatch; then break; fi
+            if brew install cmake ninja unifdef llvm lld mtools dtc gpatch; then break; fi
             echo "::warning::brew install attempt $attempt failed; refreshing and retrying"
             brew update --quiet || true
             sleep $((attempt * 10))
           done
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix gpatch)/bin" >> "$GITHUB_PATH"
 

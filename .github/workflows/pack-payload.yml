@@ -1,0 +1,106 @@
+name: pack-muyu-phase2-payload
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'Run ID of build-muyu-macos27-kernel containing kernel.macho'
+        required: true
+        default: '51734605889'
+      defconfig:
+        description: 'Device defconfig'
+        required: true
+        default: 'muyu-macos_defconfig'
+      unique_chip_id:
+        description: '8-byte hex unique-chip-id seed'
+        required: true
+        default: '0000000012345678'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Linux packing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm mtools device-tree-compiler
+          clang --version | head -1
+          ld.lld --version
+          dtc --version
+
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+
+      - name: Check out SM7675 SoC layer
+        run: |
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Download prelinked kernel.macho from kernel build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/kernel-in
+          gh run download "${{ inputs.kernel_run_id }}" -R "${{ github.repository }}" \
+            -n muyu-macos27-phase2 -p "kernel.macho" -D /tmp/kernel-in
+          ls -lh /tmp/kernel-in/kernel.macho
+          sha256sum /tmp/kernel-in/kernel.macho
+
+      - name: Build Phase-2 zero-flash payload (MUYUESP + kernel.macho.lzma + ADT + panic screen)
+        working-directory: UniXNU
+        run: |
+          set -x
+          ./unixnu defconfig "${{ inputs.defconfig }}" -D ../UniXNU-uke
+          OUT=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "OUT=$OUT"
+          # Stage scripts/ into $OUT/tree/scripts (core first, device overrides on top) without full Apple checkout
+          mkdir -p "$OUT/tree/scripts"
+          cp -R scripts/. "$OUT/tree/scripts/"
+          cp -R ../UniXNU-uke/scripts/. "$OUT/tree/scripts/"
+          # Assemble root-policies.bin from signed headers in device repo
+          python3 ../UniXNU-uke/scripts/assemble-root-policy-bundle.py --tree "$OUT/tree"
+          # Phase-2 zero-flash payload runs with native-ufs-root=0 and no Data seed; relax .config gate only for packing
+          sed -i 's/^CONFIG_XNU_OWNER_DATA_MOUNT=y/# CONFIG_XNU_OWNER_DATA_MOUNT is not set/' "$OUT/.config"
+          ./unixnu build payload -D ../UniXNU-uke --kernel /tmp/kernel-in/kernel.macho --unique-chip-id "${{ inputs.unique_chip_id }}"
+          mkdir -p ../payload-out
+          cp "$OUT/payload/payload.img" "$OUT/payload/payload.json" ../payload-out/
+          cp "$OUT/logs/"* ../payload-out/ 2>/dev/null || true
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$OUT/payload/payload.img" ::/EFI/UniXNU/unixnu.toml ../payload-out/
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$OUT/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.adt ../payload-out/
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$OUT/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho.lzma ../payload-out/
+          MTOOLS_SKIP_CHECK=1 mdir -i "$OUT/payload/payload.img" ::/EFI/UniXNU/Payloads/
+          echo "=== unixnu.toml ==="
+          cat ../payload-out/unixnu.toml
+          ls -lh ../payload-out/
+
+      - name: Upload Phase-2 payload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muyu-macos27-phase2-payload
+          path: payload-out/
+          retention-days: 14
