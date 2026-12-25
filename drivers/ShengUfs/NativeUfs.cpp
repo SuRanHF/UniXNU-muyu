@@ -81,8 +81,6 @@ int muyu_usb_cdev_read (dev_t dev, uint64_t byteOffset, uint32_t bytes, void *ds
 void muyu_usb_cdev_close (dev_t dev);
 }
 
-struct RootLayout;
-
 class NativeUfs : public IOService {
   OSDeclareDefaultStructors (NativeUfs)
   OSSharedPtr<IOMemoryMap> fMap;
@@ -93,10 +91,10 @@ class NativeUfs : public IOService {
   void inspectSmmu (void);
   void inspectContextBanks (void);
   bool startRoot (IOService *provider);
-  bool publishLayout (RootLayout *layout, IOService *provider, bool alreadyStarted);
+  bool publishLayout (void *layoutPtr, IOService *provider, bool alreadyStarted);
   static bool waitSet (uintptr_t base, unsigned offset, uint32_t mask, unsigned loops);
 public:
-  bool startUsbRootLayout (RootLayout *layout) { return publishLayout (layout, nullptr, true); }
+  bool startUsbRootLayout (void *layoutPtr) { return publishLayout (layoutPtr, nullptr, true); }
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
@@ -3786,8 +3784,9 @@ bool NativeUfs::startRoot (IOService *provider)
   return publishLayout (layout, provider, false);
 }
 
-bool NativeUfs::publishLayout (RootLayout *layout, IOService *provider, bool alreadyStarted)
+bool NativeUfs::publishLayout (void *layoutPtr, IOService *provider, bool alreadyStarted)
 {
+  RootLayout *layout = static_cast<RootLayout *> (layoutPtr);
   if (!__atomic_load_n (&gUsbRootReady, __ATOMIC_ACQUIRE)) {
     gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                        layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
@@ -3867,8 +3866,9 @@ bool NativeUfs::publishLayout (RootLayout *layout, IOService *provider, bool alr
   IOFree (layout, sizeof (RootLayout));
   if (result.phase != UfsRootPhase::Complete) {
     gPending = 0;
-    gRootDiagnostic.result = result.phase == UfsRootPhase::Identity ? kIOReturnNotPrivileged :
-      result.phase == UfsRootPhase::Schedule ? kIOReturnNoResources : kIOReturnError;
+    gRootDiagnostic.result = static_cast<uint32_t> (
+      result.phase == UfsRootPhase::Identity ? kIOReturnNotPrivileged :
+      result.phase == UfsRootPhase::Schedule ? kIOReturnNoResources : kIOReturnError);
     IOLog ("NativeUfs: root preparation failed phase=%u window=%u; nothing published\n",
            static_cast<unsigned> (result.phase), result.index);
     if (!alreadyStarted && provider) IOService::stop (provider);
