@@ -62,6 +62,16 @@ on:
         options:
           - 'false'
           - 'true'
+      runner:
+        description: 'GitHub Actions macOS runner label'
+        required: true
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: read
@@ -81,7 +91,7 @@ env:
 
 jobs:
   kernel:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
 
     steps:
