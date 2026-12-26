@@ -423,7 +423,7 @@ display-rotation = 270
 [adt.chosen.bytes]
 # The configured en0 address, consumed by original MobileGestalt Wi-Fi capability.
 mac-address-wifi0 = "020000756750"
-boot-manifest-hash = "148316f0bb4484b19cda323503ffcb454fcc96d089087cd1f140725337c7cb8c435b86e560c193df76821ca121e262e9"
+boot-manifest-hash = "4c3113e4667ea155c7ee70d64e70d5dbd9a59546554bcc318860523b6c2c74e4763cd8f2b32c61d8892aa11fd001d7a9"
 owner-boot-manifest-domain = "5665726966696564526f6f742e4f776e6572426f6f745365742e763100"
 
 [adt.defaults.u32]
