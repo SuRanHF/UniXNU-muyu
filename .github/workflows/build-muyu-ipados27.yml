@@ -32,7 +32,7 @@ env:
 jobs:
   foundation:
     name: iPadOS 27.0.1 Root Policies, Data Seed & Trust Bundle
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 180
     steps:
       - name: Check out UniXNU-muyu (ipados-27.0.1)
@@ -52,8 +52,9 @@ jobs:
         run: |
           brew install openssl@3
           mkdir -p "$HOME/.local/bin"
+          ARCH=$(uname -m)
           IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if "macOS_arm64" in a["name"] and a["name"].endswith(".tar.gz")))')
+            | python3 -c "import json,sys; r=json.load(sys.stdin); arch='$ARCH'; print(next(a['browser_download_url'] for a in r['assets'] if f'macOS_{arch}' in a['name'] and a['name'].endswith('.tar.gz')))")
           echo "Downloading $IPSW_URL"
           curl -fsSL "$IPSW_URL" | tar -xz -C "$HOME/.local/bin" ipsw
           chmod +x "$HOME/.local/bin/ipsw"
@@ -173,8 +174,9 @@ jobs:
             SKIP_FLAG="--skip-setup"
           fi
           DATA_GIB="${{ github.event.inputs.data_gib || '80' }}"
-          python3 scripts/make-data-seed.py "$MOUNT_DIR" out/foundation/data.dbr \
+          sudo python3 scripts/make-data-seed.py "$MOUNT_DIR" out/foundation/data.dbr \
             --gib "$DATA_GIB" --build 24A446 $SKIP_FLAG | tee out/foundation/data-seed.log
+          sudo chown -R "$(id -u):$(id -g)" out/foundation
 
           # Extract exact Data volume UUID
           python3 - <<'PY'
@@ -209,7 +211,7 @@ jobs:
 
   native-metal:
     name: NativeMetal iPadOS 27 GPU Addon (Adreno 735)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out UniXNU core
@@ -289,7 +291,7 @@ jobs:
   kernel:
     name: Prelink muyu iPadOS 27.0.1 Kernel
     needs: foundation
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 240
     env:
       MUYU_SENTINEL_FW: '1'
