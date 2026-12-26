@@ -62,7 +62,14 @@ if not library.is_file():
     include = args.verified_root / 'include'
     sources = [args.verified_root / 'src/verified_root.c', args.verified_root / 'tests/openssl_provider.c']
     if sys.platform == 'darwin':
-        openssl = subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip()
+        openssl = None
+        for cand in ('openssl@3', 'openssl@4', 'openssl'):
+            p = subprocess.run(['brew', '--prefix', cand], capture_output=True, text=True)
+            if p.returncode == 0 and (Path(p.stdout.strip()) / 'include/openssl/evp.h').is_file():
+                openssl = p.stdout.strip()
+                break
+        if not openssl:
+            raise SystemExit('OpenSSL headers not found via Homebrew (openssl@3 / openssl@4)')
         command = ['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
                    '-I', str(include), '-I', f'{openssl}/include', *map(str, sources),
                    '-L', f'{openssl}/lib', '-lcrypto', '-o', str(library)]

@@ -50,11 +50,23 @@ jobs:
 
       - name: Install OpenSSL & prebuilt blacktop/ipsw
         run: |
-          brew install openssl@3
+          set -euo pipefail
+          OPENSSL_FOUND=""
+          for cand in openssl@3 openssl@4 openssl; do
+            p=$(brew --prefix "$cand" 2>/dev/null || true)
+            if [ -n "$p" ] && [ -f "$p/include/openssl/evp.h" ]; then
+              OPENSSL_FOUND="$p"
+              echo "Using preinstalled $cand at $p"
+              break
+            fi
+          done
+          if [ -z "$OPENSSL_FOUND" ]; then
+            brew install openssl@3
+          fi
           mkdir -p "$HOME/.local/bin"
           ARCH=$(uname -m)
           IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c "import json,sys; r=json.load(sys.stdin); arch='$ARCH'; print(next(a['browser_download_url'] for a in r['assets'] if f'macOS_{arch}' in a['name'] and a['name'].endswith('.tar.gz')))")
+            | python3 -c "import json,sys; r=json.load(sys.stdin); arch='$ARCH'; print(next(a['browser_download_url'] for a in r['assets'] if a['name'].startswith('ipsw_') and f'macOS_{arch}.tar.gz' in a['name']))")
           echo "Downloading $IPSW_URL"
           curl -fsSL "$IPSW_URL" | tar -xz -C "$HOME/.local/bin" ipsw
           chmod +x "$HOME/.local/bin/ipsw"
@@ -228,10 +240,19 @@ jobs:
           ref: ${{ env.NATIVEMETAL_REF }}
           path: UniXNU/drivers/NativeMetal
 
-      - name: Set up Mesa venv and pinned Mesa commit
+      - name: Set up Mesa venv, prebuilt glslangValidator, and pinned Mesa commit
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GLSL_URL=$(curl -fsSL https://api.github.com/repos/KhronosGroup/glslang/releases/latest \
+            | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if 'macos-universal-release.tar.gz' in a['name']))")
+          echo "Downloading $GLSL_URL"
+          curl -fsSL "$GLSL_URL" | tar -xz -C "$HOME/.local" --strip-components=0 bin/glslangValidator || \
+            (mkdir -p /tmp/glsl && curl -fsSL "$GLSL_URL" | tar -xz -C /tmp/glsl && cp "$(find /tmp/glsl -name glslangValidator -type f | head -n 1)" "$HOME/.local/bin/glslangValidator")
+          chmod +x "$HOME/.local/bin/glslangValidator"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/glslangValidator" --version || true
           python3 -m venv .cache/mesa-venv
           .cache/mesa-venv/bin/pip install --quiet --upgrade pip meson ninja mako pyyaml packaging
           MESA_COMMIT=$(python3 -c 'import json; print(json.load(open("drivers/NativeMetal/manifests/mesa_pin.json"))["mesa_commit"])')
@@ -291,7 +312,7 @@ jobs:
   kernel:
     name: Prelink muyu iPadOS 27.0.1 Kernel
     needs: foundation
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 240
     env:
       MUYU_SENTINEL_FW: '1'
