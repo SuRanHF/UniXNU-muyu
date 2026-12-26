@@ -24,6 +24,54 @@ def stage_rx_alignment(source: Path, out: Path) -> Path:
     return staged
 
 
+def ensure_ath11k_sources(module: Path) -> None:
+    """Pre-checkout exact locked commits for linux/freebsd before fetch-sources.py.
+
+    Upstream fetch-sources.py clones `--depth 1 --branch <ref>`, which fails when a
+    moving branch like freebsd releng/* advances past the pinned commit in source-lock.json.
+    """
+    if (module / 'out/source-identity.json').is_file() and (module / 'deps/linux/drivers/net/wireless/ath/ath11k').is_dir():
+        return
+    lock = json.loads((module / 'tools/source-lock.json').read_text())
+    deps = module / 'deps'
+    deps.mkdir(exist_ok=True)
+    for name in ('linux', 'freebsd'):
+        src = lock[name]
+        directory = deps / name
+        commit = src['commit']
+        need = True
+        if (directory / '.git').exists():
+            rev = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'],
+                                 capture_output=True, text=True)
+            if rev.returncode == 0 and rev.stdout.strip() == commit:
+                need = False
+        if need:
+            if directory.exists():
+                import shutil
+                shutil.rmtree(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            subprocess.run(['git', 'init', '-q', str(directory)], check=True)
+            subprocess.run(['git', '-C', str(directory), 'remote', 'add', 'origin', src['url']], check=True)
+            subprocess.run(['git', '-C', str(directory), 'config', 'core.sparseCheckout', 'true'], check=True)
+            subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                           input='\n'.join(src['paths']) + '\n', text=True, check=True)
+            # Try exact commit fetch (GitHub freebsd-src), then tag/ref fetch (git.kernel.org linux v7.0.14)
+            fetched = False
+            for fcmd in (
+                ['git', '-C', str(directory), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', commit],
+                ['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', commit],
+                ['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', f"refs/tags/{src['ref']}"],
+                ['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', src['ref']],
+            ):
+                if subprocess.run(fcmd).returncode == 0:
+                    fetched = True
+                    break
+            if not fetched:
+                raise SystemExit(f"failed to fetch locked {name} commit {commit}")
+            subprocess.run(['git', '-C', str(directory), 'checkout', '-q', '--force', 'FETCH_HEAD'], check=True)
+    subprocess.run(['python3', str(module / 'tools/fetch-sources.py')], check=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('module', type=Path)
@@ -32,8 +80,7 @@ def main():
     args = ap.parse_args()
     module, out = args.module.resolve(), args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    if not (module / 'deps/linux/drivers/net/wireless/ath/ath11k').is_dir():
-        subprocess.run(['python3', str(module / 'tools/fetch-sources.py')], check=True)
+    ensure_ath11k_sources(module)
     subprocess.run(['python3', str(module / 'tools/prepare-ath11k.py')], check=True)
     subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True)
     clang = subprocess.check_output(['xcrun', '-f', 'clang'], text=True).strip()
