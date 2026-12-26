@@ -87,7 +87,22 @@ jobs:
           echo "Using llvm-objcopy: $(command -v llvm-objcopy)"
 
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          MACOS_SDK=$(xcrun --sdk macosx --show-sdk-path)
           echo "Using iPhoneOS SDK: $SDK"
+          echo "Using macOS Host SDK: $MACOS_SDK"
+
+          # Host build scripts (e.g. crate `object`) compile for x86_64-apple-darwin while build-native-metal-ios27.py
+          # exports SDKROOT=<iPhoneOS.sdk> for cargo; force the host linker to use MacOSX.sdk so host build scripts link cleanly.
+          cat >/tmp/macos-host-cc <<EOF
+          #!/bin/sh
+          unset SDKROOT
+          exec /usr/bin/clang -isysroot "$MACOS_SDK" "\$@"
+          EOF
+          chmod +x /tmp/macos-host-cc
+          export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=/tmp/macos-host-cc
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/tmp/macos-host-cc
+          export CC_x86_64_apple_darwin=/tmp/macos-host-cc
+          export CC_aarch64_apple_darwin=/tmp/macos-host-cc
 
           # Build a lightweight symlink overlay link-sdk that adds IOGPU.tbd if Xcode's public SDK omits PrivateFrameworks/IOGPU.framework
           LINK_SDK="/tmp/muyu-ios-link-sdk"
