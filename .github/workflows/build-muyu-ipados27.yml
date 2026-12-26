@@ -87,22 +87,31 @@ jobs:
           mkdir -p artifacts
           cp sentinel-manifest.json artifacts/ 2>/dev/null || true
           cp UniXNU-uke/package/OwnerBootIdentity.h UniXNU-uke/board.toml UniXNU-uke/configs/muyu_ipados27_defconfig artifacts/ 2>/dev/null || true
-          KERNEL=$(find UniXNU/out -name 'kernel.macho' -type f | head -n 1 || true)
-          if [ -n "$KERNEL" ]; then
-            KDIR=$(dirname "$KERNEL")
+          WORK_DIR="UniXNU/out/uke/ipados-27.0.1-24A446/muyu_ipados27"
+          SOC_DTS=$(find UniXNU/.cache UniXNU/out -path '*/sm7675*/dts' -type d 2>/dev/null | head -n 1 || true)
+          if [ -n "$SOC_DTS" ]; then
+            dtc -I dts -O dtb -i "$SOC_DTS" -o artifacts/hardware.dtb UniXNU-uke/dts/uke.dts || true
+          fi
+          KERNEL="$WORK_DIR/kernel/kernel.macho"
+          if [ -f "$KERNEL" ]; then
             cp "$KERNEL" artifacts/kernel.macho
-            cp "$KDIR/kernel.json" artifacts/kernel.json 2>/dev/null || true
-            shasum -a 256 artifacts/kernel.macho | tee artifacts/kernel.macho.sha256
+            cp "$WORK_DIR/kernel/kernel.json" artifacts/kernel.json 2>/dev/null || true
+            cp "$KERNEL" artifacts/kernel.panic-screen.macho
+            if python3 "$WORK_DIR/tree/scripts/patch-xnu-entry-probe.py" artifacts/kernel.panic-screen.macho --panic-screen --no-reset; then
+              python3 "$WORK_DIR/tree/scripts/seal-source-crypto-kernel.py" artifacts/kernel.panic-screen.macho || true
+            else
+              rm -f artifacts/kernel.panic-screen.macho
+            fi
+            shasum -a 256 artifacts/kernel*.macho | tee artifacts/kernel.macho.sha256
           else
             echo "kernel.macho not produced" | tee artifacts/MISSING.txt
           fi
-          RP=$(find UniXNU/out -name 'root-policies.bin' -type f | head -n 1 || true)
-          if [ -n "$RP" ]; then
+          RP="$WORK_DIR/tree/build/sheng-source-storage/root-policies.bin"
+          if [ -f "$RP" ]; then
             cp "$RP" artifacts/root-policies.bin
           fi
-          LOGS=$(find UniXNU/out -maxdepth 5 -type d -name 'logs' | head -n 1 || true)
-          if [ -n "$LOGS" ]; then
-            cp -R "$LOGS" artifacts/logs
+          if [ -d "$WORK_DIR/logs" ]; then
+            cp -R "$WORK_DIR/logs" artifacts/logs
           fi
           ls -lh artifacts/
 

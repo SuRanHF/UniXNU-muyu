@@ -32,6 +32,8 @@ def main():
     args = ap.parse_args()
     module, out = args.module.resolve(), args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if not (module / 'deps/linux/drivers/net/wireless/ath/ath11k').is_dir():
+        subprocess.run(['python3', str(module / 'tools/fetch-sources.py')], check=True)
     subprocess.run(['python3', str(module / 'tools/prepare-ath11k.py')], check=True)
     subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True)
     clang = subprocess.check_output(['xcrun', '-f', 'clang'], text=True).strip()
