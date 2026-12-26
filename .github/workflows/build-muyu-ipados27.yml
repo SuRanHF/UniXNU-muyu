@@ -57,6 +57,20 @@ jobs:
           if [ -x "$LLVM_TOOLS_DIR/rust-lld" ] && ! command -v ld.lld >/dev/null 2>&1; then
             ln -sf "$LLVM_TOOLS_DIR/rust-lld" "$HOME/.local/bin/ld.lld"
           fi
+          # Mirror prebuilt llvm-tools into /usr/local/opt/llvm/bin and /opt/homebrew/opt/llvm/bin
+          # so scripts querying `brew --prefix llvm` find llvm-objcopy / llvm-nm / ld.lld without compiling LLVM.
+          sudo mkdir -p /usr/local/opt/llvm/bin /opt/homebrew/opt/llvm/bin
+          for f in "$LLVM_TOOLS_DIR"/*; do
+            base="$(basename "$f")"
+            sudo ln -sf "$f" "/usr/local/opt/llvm/bin/$base"
+            sudo ln -sf "$f" "/opt/homebrew/opt/llvm/bin/$base"
+          done
+          if [ -x "$LLVM_TOOLS_DIR/rust-lld" ]; then
+            sudo ln -sf "$LLVM_TOOLS_DIR/rust-lld" /usr/local/opt/llvm/bin/ld.lld
+            sudo ln -sf "$LLVM_TOOLS_DIR/rust-lld" /opt/homebrew/opt/llvm/bin/ld.lld
+          fi
+          sudo ln -sf "$(xcrun -f clang)" /usr/local/opt/llvm/bin/clang
+          sudo ln -sf "$(xcrun -f clang)" /opt/homebrew/opt/llvm/bin/clang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$LLVM_TOOLS_DIR:$PATH"
 
