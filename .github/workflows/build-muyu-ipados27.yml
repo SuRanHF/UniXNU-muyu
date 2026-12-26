@@ -28,6 +28,7 @@ jobs:
       MUYU_TOUCH_RAW_SIZE: '245760'
       HOST_COMPAT_CFLAGS: ''
       HOST_COMPAT_LIBS: ''
+      XNU_KERNEL_CHAINED_FIXUPS: '1'
     steps:
       - name: Check out UniXNU-muyu (ipados-27.0.1)
         uses: actions/checkout@v4
@@ -114,20 +115,44 @@ jobs:
             --manifest sentinel-manifest.json
           ls -la UniXNU-uke/scripts/policies/ipados-27.0.1-24A446/OS UniXNU-uke/scripts/policies/ipados-27.0.1-24A446/SystemOS
 
-      - name: Build and prelink muyu iPadOS 27.0.1 kernel
+      - name: Patch fileset-reference native-stubs regex & build kernel
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          old = r'uke_boot_stage(?:_bind|_unbind)?))"'
+          new = r'uke_[a-z0-9_]+|boot_flight_[a-z0-9_]+|sheng_[a-z0-9_]+))"'
+          for p in [
+              Path('scripts/build-fileset-release-reference.py'),
+              Path('out/uke/ipados-27.0.1-24A446/muyu_ipados27/tree/scripts/build-fileset-release-reference.py'),
+          ]:
+              if p.is_file():
+                  t = p.read_text()
+                  if old in t:
+                      t = t.replace(old, new, 1)
+                  t = t.replace("'MAKEJOBS=-j8'", "f'MAKEJOBS=-j{os.cpu_count() or 8}'")
+                  p.write_text(t)
+                  print('Patched', p)
+          PY
+          NCPUS="$(sysctl -n hw.ncpu || echo 8)"
+          echo "Using JOBS=$NCPUS"
           ./unixnu status -D ../UniXNU-uke
-          ./unixnu build kernel -D ../UniXNU-uke
+          ./unixnu build kernel -j "$NCPUS" -D ../UniXNU-uke
 
       - name: Package kernel artifacts & diagnostics
         if: always()
         run: |
-          mkdir -p artifacts
+          mkdir -p artifacts/fileset-reference
           cp sentinel-manifest.json artifacts/ 2>/dev/null || true
           cp UniXNU-uke/package/OwnerBootIdentity.h UniXNU-uke/board.toml UniXNU-uke/configs/muyu_ipados27_defconfig artifacts/ 2>/dev/null || true
           WORK_DIR="UniXNU/out/uke/ipados-27.0.1-24A446/muyu_ipados27"
+          REF_DIR="$WORK_DIR/tree/build/xnu/fileset-reference"
+          if [ -f "$REF_DIR/mach.release.bcm2837.unstripped.noctf" ]; then
+            cp "$REF_DIR/mach.release.bcm2837.unstripped.noctf" artifacts/fileset-reference/
+            cp "$REF_DIR/mach.release.bcm2837.unstripped.json" artifacts/fileset-reference/ 2>/dev/null || true
+            shasum -a 256 artifacts/fileset-reference/mach.release.bcm2837.unstripped.noctf | tee artifacts/fileset-reference/reference.sha256
+          fi
           SOC_DTS=$(find UniXNU/.cache UniXNU/out -path '*/sm7675*/dts' -type d 2>/dev/null | head -n 1 || true)
           if [ -n "$SOC_DTS" ]; then
             dtc -I dts -O dtb -i "$SOC_DTS" -o artifacts/hardware.dtb UniXNU-uke/dts/uke.dts || true
