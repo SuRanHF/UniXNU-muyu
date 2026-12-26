@@ -1,0 +1,14 @@
+# Board patches, applied after the arch, soc and os layer series.
+offline-owner-root-auth-bypass.patch
+zzzz-offline-owner-systemos-bringup.patch
+zzzzz-video-console-physical-fb.patch
+zzzzzz-video-console-text.patch
+zzzzzzz-last-panic-print.patch
+zzzzzzzz-uke-pmap-assert-owner.patch
+zzzzzzzz-uke-watchdog-policy.patch
+zzzzzzzzz-uke-ramoops-print.patch
+zzzzzzzzzzz-uke-panic-flush.patch
+zzzzzzzzzzz-uke-trustcache-headers.patch
+zzzzzzzzzzz-uke-vm-alloc-log.patch
+zzzzzzzzzzzz-uke-gpu-sandbox-client-grant.patch
+zzzzzzzzzzzz-uke-gpu-addon-stage-log.patch

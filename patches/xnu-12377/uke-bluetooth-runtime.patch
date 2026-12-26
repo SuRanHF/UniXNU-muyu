@@ -1,0 +1,41 @@
+From: Uke integration <uke@local>
+Subject: [PATCH] Mount the native Bluetooth stack from the owner addon
+
+Adapt the UniXNU-sheng Bluetooth runtime mount to the Uke patch order.
+Mount the native daemon only after its capability adapter is visible.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8839,5 +8839,32 @@
+ 		printf("[appsync-runtime] library=%d/%d\n", as_lib_stage, as_lib_status);
+ 	}
++	/* Standard system paths retain launchd policy and dyld library lookup. */
++	uint32_t bluetooth_enabled = 0;
++	if (PE_parse_boot_argn("bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
++		static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";
++		static const char bt_bin_source[] = "/private/var/ngpu/bluetooth-bin", bt_bin_point[] = "/usr/sbin";
++		static volatile int bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source),
++		    bt_lib_point, sizeof(bt_lib_point), "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib", &bt_lib_stage, &bt_lib_status);
++		if (bt_lib_stage == 5 && !bt_lib_status) {
++			native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source),
++			    bt_bin_point, sizeof(bt_bin_point), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime", &bt_bin_stage, &bt_bin_status);
++		}
++		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d\n", bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
++		uint32_t pencil_mode = 0;
++		if (PE_parse_boot_argn("uke-pencil", &pencil_mode, sizeof(pencil_mode)) && (pencil_mode >= 2 && pencil_mode <= 4)) {
++			/* CoreServices is scanned for apps and keeps /Applications on its staged union. */
++			static const char pencil_apps[] = "/private/var/ngpu/pencil-pairing/apps";
++			static const char core_services[] = "/System/Library/CoreServices";
++			static volatile int stage, status;
++			native_gpu_addon_mount(p, scratch, 0x600, pencil_apps, sizeof(pencil_apps),
++			    core_services, sizeof(core_services), "/System/Library/CoreServices/SpringBoard.app/Info.plist",
++			    "/System/Library/CoreServices/UkePenPairing.app/Info.plist", &stage, &status);
++			printf("[pencil-pairing] app=%d/%d\n", stage, status);
++		}
++
++		/* The Bluetooth Settings app is resolved from the sealed OS volume. */
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

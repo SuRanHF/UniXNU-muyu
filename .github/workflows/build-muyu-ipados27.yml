@@ -1,0 +1,391 @@
+name: Build muyu iPadOS 27.0.1 (24A446)
+
+on:
+  push:
+    branches: [ipados-27.0.1]
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: 'APFS Data seed size in GiB (fits inside 100 GiB ipados partition)'
+        required: false
+        default: '80'
+      skip_setup:
+        description: 'Skip iPadOS Setup Assistant on first boot'
+        required: false
+        default: 'true'
+
+concurrency:
+  group: build-muyu-ipados27-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UNIXNU_CORE_REPO: Allenwdk/UniXNU
+  UNIXNU_CORE_REF: c0d82c0a52884217aca1e56eecf35453675bf2f9
+  NATIVEMETAL_REPO: Allenwdk/NativeMetal
+  NATIVEMETAL_REF: d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  foundation:
+    name: iPadOS 27.0.1 Root Policies, Data Seed & Trust Bundle
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out UniXNU-muyu (ipados-27.0.1)
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UNIXNU_CORE_REPO }}
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Install OpenSSL & prebuilt blacktop/ipsw
+        run: |
+          brew install openssl@3
+          mkdir -p "$HOME/.local/bin"
+          IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if "macOS_arm64" in a["name"] and a["name"].endswith(".tar.gz")))')
+          echo "Downloading $IPSW_URL"
+          curl -fsSL "$IPSW_URL" | tar -xz -C "$HOME/.local/bin" ipsw
+          chmod +x "$HOME/.local/bin/ipsw"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ipsw" version
+
+      - name: Fetch SM7675, VerifiedRoot, and 24A446 IPSW members
+        working-directory: UniXNU
+        run: |
+          ./unixnu fetch sm7675 VerifiedRoot -D ../UniXNU-uke
+          ./unixnu ipsw fetch OS Cryptex1,SystemOS StaticTrustCache Cryptex1,SystemTrustCache -D ../UniXNU-uke
+          ls -lh out/ipsw/24A446/
+
+      - name: Sign & verify OS and SystemOS root policies + OwnerBootIdentity.h
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          mkdir -p out/foundation/policies/24A446/OS out/foundation/policies/24A446/SystemOS out/foundation/vroot
+
+          OS_FILE=$(python3 -c 'import pathlib; p=sorted(pathlib.Path("out/ipsw/24A446").glob("*.dmg*")); print(max((x for x in p if not x.name.endswith((".json",".trustcache"))), key=lambda x: x.stat().st_size))')
+          SYS_FILE=$(python3 -c 'import pathlib; p=sorted(pathlib.Path("out/ipsw/24A446").glob("*.dmg*")); c=sorted((x for x in p if not x.name.endswith((".json",".trustcache"))), key=lambda x: x.stat().st_size); print(c[-2])')
+          echo "OS_FILE=$OS_FILE"
+          echo "SYS_FILE=$SYS_FILE"
+
+          # Decrypt AEA if needed and free .aea copies to keep runner disk comfortable
+          decrypt_one() {
+            local src="$1"
+            case "$src" in
+              *.aea)
+                local plain
+                plain=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$src" | tail -1)
+                rm -f "$src"
+                echo "$plain"
+                ;;
+              *) echo "$src" ;;
+            esac
+          }
+
+          OS_DMG=$(decrypt_one "$OS_FILE")
+          SYS_DMG=$(decrypt_one "$SYS_FILE")
+          echo "OS_DMG=$OS_DMG" >> "$GITHUB_ENV"
+          echo "SYS_DMG=$SYS_DMG" >> "$GITHUB_ENV"
+          df -h /
+
+          python3 ../UniXNU-uke/scripts/make-root-policy-27.py \
+            --component OS \
+            --image "$OS_DMG" \
+            --profile profiles/os/ipados-27.0.1-24A446/profile.toml \
+            --verified-root kits/VerifiedRoot \
+            --host out/verified-root-24A446/host \
+            --output out/verified-root-24A446/OS
+
+          python3 ../UniXNU-uke/scripts/make-root-policy-27.py \
+            --component SystemOS \
+            --image "$SYS_DMG" \
+            --profile profiles/os/ipados-27.0.1-24A446/profile.toml \
+            --verified-root kits/VerifiedRoot \
+            --host out/verified-root-24A446/host \
+            --output out/verified-root-24A446/SystemOS
+
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil
+
+          root = pathlib.Path('out/verified-root-24A446')
+          out = pathlib.Path('out/foundation')
+          hdr_hashes = []
+          for name in ('OS', 'SystemOS'):
+              full = (root / name / 'manifest.bin').read_bytes()
+              assert len(full) > 544, f'{name} manifest too short: {len(full)}'
+              hdr, table = full[:544], full[544:]
+              (out / 'policies/24A446' / name / 'manifest.bin').write_bytes(hdr)
+              shutil.copyfile(root / name / 'trusted-key.bin', out / 'policies/24A446' / name / 'trusted-key.bin')
+              shutil.copyfile(root / name / 'verification.json', out / 'policies/24A446' / name / 'verification.json')
+              (out / 'vroot' / f'{name}.vroot').write_bytes(table)
+              h = hashlib.sha256(hdr).digest()
+              hdr_hashes.append(h)
+              print(f'{name}: header=544B sha256={h.hex()} vroot={len(table)}B')
+
+          domain = b'VerifiedRoot.OwnerBootSet.v1\x00'
+          boot_set = hashlib.sha384(domain + hdr_hashes[0] + hdr_hashes[1]).digest()
+          (out / 'boot-manifest-hash.txt').write_text(boot_set.hex() + '\n')
+          print('boot-manifest-hash:', boot_set.hex())
+
+          def c_arr(b): return ','.join(str(x) for x in b)
+          header_c = (
+              '// Auto-generated for muyu iPadOS 27.0.1 (24A446) signed root policies.\n'
+              '#pragma once\n'
+              '#include <stdint.h>\n'
+              f'static const uint8_t owner_boot_set_hash[48] = {{{c_arr(boot_set)}}};\n'
+              'static const uint8_t owner_policy_header_sha256[2][32] = {\n'
+              f'{{{c_arr(hdr_hashes[0])}}},\n'
+              f'{{{c_arr(hdr_hashes[1])}}}}};\n'
+              'static const char owner_boot_set_domain[] = "VerifiedRoot.OwnerBootSet.v1";\n'
+          )
+          (out / 'OwnerBootIdentity.h').write_text(header_c)
+          PY
+
+      - name: Build 80 GiB APFS Data seed (data.dbr) & base owner-trust.bundle
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          # Bundle official 24A446 trust caches
+          STATIC_TC=$(python3 -c 'import json,pathlib; print(next(str(p.with_suffix("")) for p in pathlib.Path("out/ipsw/24A446").glob("*.json") if json.loads(p.read_text()).get("component")=="StaticTrustCache"))')
+          SYSTEM_TC=$(python3 -c 'import json,pathlib; print(next(str(p.with_suffix("")) for p in pathlib.Path("out/ipsw/24A446").glob("*.json") if json.loads(p.read_text()).get("component")=="Cryptex1,SystemTrustCache"))')
+          python3 scripts/bundle-ipsw-trust.py out/foundation/owner-trust-base.bundle "$STATIC_TC" "$SYSTEM_TC"
+          cp "$STATIC_TC" out/foundation/StaticTrustCache.im4p
+          cp "$SYSTEM_TC" out/foundation/SystemTrustCache.im4p
+
+          # Mount decrypted OS DMG read-only and generate APFS Data seed
+          MOUNT_DIR="$PWD/out/os-mount"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_DIR" "$OS_DMG"
+          trap 'hdiutil detach "$MOUNT_DIR" -force || true' EXIT
+
+          SKIP_FLAG=""
+          if [ "${{ github.event.inputs.skip_setup || 'true' }}" = "true" ]; then
+            SKIP_FLAG="--skip-setup"
+          fi
+          DATA_GIB="${{ github.event.inputs.data_gib || '80' }}"
+          python3 scripts/make-data-seed.py "$MOUNT_DIR" out/foundation/data.dbr \
+            --gib "$DATA_GIB" --build 24A446 $SKIP_FLAG | tee out/foundation/data-seed.log
+
+          # Extract exact Data volume UUID
+          python3 - <<'PY'
+          import json, pathlib, re
+          log = pathlib.Path('out/foundation/data-seed.log').read_text()
+          sidecar = pathlib.Path('out/foundation/data.dbr.json')
+          uuid_val = None
+          if sidecar.is_file():
+              meta = json.loads(sidecar.read_text())
+              for k in ('volume_uuid', 'data_volume_uuid', 'uuid'):
+                  if meta.get(k):
+                      uuid_val = str(meta[k]).upper()
+                      break
+          if not uuid_val:
+              m = re.search(r'([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})', log)
+              assert m, f'Could not extract Data volume UUID from {log}'
+              uuid_val = m.group(1).upper()
+          pathlib.Path('out/foundation/data-seed-uuid.txt').write_text(uuid_val + '\n')
+          print('DATA_VOLUME_UUID:', uuid_val)
+          PY
+
+          hdiutil detach "$MOUNT_DIR" || true
+          ls -lh out/foundation/ out/foundation/vroot/
+
+      - name: Upload foundation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muyu-ipados27-foundation
+          path: UniXNU/out/foundation/
+          if-no-files-found: error
+          retention-days: 14
+
+  native-metal:
+    name: NativeMetal iPadOS 27 GPU Addon (Adreno 735)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UNIXNU_CORE_REPO }}
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+
+      - name: Check out NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NATIVEMETAL_REPO }}
+          ref: ${{ env.NATIVEMETAL_REF }}
+          path: UniXNU/drivers/NativeMetal
+
+      - name: Set up Mesa venv and pinned Mesa commit
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/pip install --quiet --upgrade pip meson ninja mako pyyaml packaging
+          MESA_COMMIT=$(python3 -c 'import json; print(json.load(open("drivers/NativeMetal/manifests/mesa_pin.json"))["mesa_commit"])')
+          MESA_REPO=$(python3 -c 'import json; print(json.load(open("drivers/NativeMetal/manifests/mesa_pin.json"))["mesa_repository"])')
+          mkdir -p .cache/mesa-work
+          git -C .cache/mesa-work init
+          git -C .cache/mesa-work remote add origin "$MESA_REPO"
+          git -C .cache/mesa-work fetch --depth 1 origin "$MESA_COMMIT"
+          git -C .cache/mesa-work checkout --detach FETCH_HEAD
+
+      - name: Build NativeMetal iPadOS 27 bundle & pack gpuaddon.bin
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "Using iPhoneOS SDK: $SDK"
+          python3 scripts/build-native-metal-ios27.py \
+            --header-sdk "$SDK" \
+            --link-sdk "$SDK" \
+            --jobs 4
+
+          mkdir -p out/native-metal
+          python3 - <<'PY'
+          import importlib.util, json, pathlib, shutil
+          spec = importlib.util.spec_from_file_location('addon', 'scripts/addon-add-dir.py')
+          addon = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(addon)
+
+          build = pathlib.Path('build/native-metal-ios27')
+          stem = 'NativeAdrenoMetalV2'
+          bundle = build / f'{stem}.bundle'
+          meta = json.loads((build / 'trust.json').read_text())
+          files = [
+              (f'addons/{stem}.publish', 0o644, b'1\n'),
+              *[(f'addons/{stem}.bundle/{p.relative_to(bundle).as_posix()}',
+                 0o755 if p == bundle / stem else 0o644, p.read_bytes())
+                for p in sorted(bundle.rglob('*')) if p.is_file()],
+          ]
+          worker = build / 'NativeAdrenoShaderCacheWorker'
+          if worker.is_file():
+              files.append(('addons/NativeAdrenoShaderCacheWorker', 0o755, worker.read_bytes()))
+          out = pathlib.Path('out/native-metal')
+          addon.write(out / 'gpuaddon.bin', files)
+          shutil.copyfile(build / 'trust.json', out / 'trust.json')
+          print(f'Packed gpuaddon.bin: {(out / "gpuaddon.bin").stat().st_size} bytes, {len(files)} entries')
+          PY
+
+      - name: Upload NativeMetal addon artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: muyu-ipados27-native-metal
+          path: UniXNU/out/native-metal/
+          if-no-files-found: warn
+          retention-days: 14
+
+  kernel:
+    name: Prelink muyu iPadOS 27.0.1 Kernel
+    needs: foundation
+    runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      MUYU_SENTINEL_FW: '1'
+      MUYU_TOUCH_RAW_SIZE: '245760'
+      HOST_COMPAT_CFLAGS: ''
+      HOST_COMPAT_LIBS: ''
+    steps:
+      - name: Check out UniXNU-muyu (ipados-27.0.1)
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UNIXNU_CORE_REPO }}
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Download foundation outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: muyu-ipados27-foundation
+          path: foundation
+
+      - name: Install host tools
+        run: |
+          brew install cmake ninja unifdef llvm mtools dtc
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+
+      - name: Wire signed policies, OwnerBootIdentity.h, and DATA_VOLUME_UUID
+        run: |
+          set -euo pipefail
+          cp foundation/OwnerBootIdentity.h UniXNU-uke/package/OwnerBootIdentity.h
+          mkdir -p UniXNU-uke/scripts/policies/24A446
+          cp -R foundation/policies/24A446/* UniXNU-uke/scripts/policies/24A446/
+          DATA_UUID=$(tr -d '[:space:]' < foundation/data-seed-uuid.txt)
+          BOOT_HASH=$(tr -d '[:space:]' < foundation/boot-manifest-hash.txt)
+          python3 - "$DATA_UUID" "$BOOT_HASH" <<'PY'
+          import pathlib, re, sys
+          data_uuid, boot_hash = sys.argv[1], sys.argv[2]
+          dc = pathlib.Path('UniXNU-uke/configs/muyu_ipados27_defconfig')
+          dc.write_text(re.sub(r'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="[^"]+"',
+                               f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{data_uuid}"', dc.read_text()))
+          bt = pathlib.Path('UniXNU-uke/board.toml')
+          bt.write_text(re.sub(r'boot-manifest-hash = "[^"]+"',
+                               f'boot-manifest-hash = "{boot_hash}"', bt.read_text()))
+          print(f'Wired DATA_VOLUME_UUID={data_uuid} and boot-manifest-hash={boot_hash}')
+          PY
+
+      - name: Fetch feeds and 24A446 KernelCache/DeviceTree
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig muyu_ipados27_defconfig -D ../UniXNU-uke
+          ./unixnu fetch -D ../UniXNU-uke
+          ./unixnu ipsw fetch KernelCache DeviceTree -D ../UniXNU-uke
+
+      - name: Stage deterministic vendor-firmware sentinels (zero proprietary bytes)
+        run: |
+          python3 UniXNU-uke/scripts/stage-muyu-sentinels.py \
+            --root UniXNU-uke \
+            --root UniXNU/out/uke/tree \
+            --manifest sentinel-manifest.json
+
+      - name: Build and prelink muyu iPadOS 27.0.1 kernel
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu status -D ../UniXNU-uke
+          ./unixnu build kernel -D ../UniXNU-uke
+
+      - name: Package kernel artifacts & diagnostics
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cp sentinel-manifest.json artifacts/ 2>/dev/null || true
+          cp foundation/OwnerBootIdentity.h foundation/boot-manifest-hash.txt foundation/data-seed-uuid.txt artifacts/ 2>/dev/null || true
+          cp UniXNU-uke/board.toml UniXNU-uke/configs/muyu_ipados27_defconfig artifacts/ 2>/dev/null || true
+          if [ -f UniXNU/out/uke/kernel/kernel.macho ]; then
+            cp UniXNU/out/uke/kernel/kernel.macho artifacts/
+            cp UniXNU/out/uke/kernel/kernel.json artifacts/ 2>/dev/null || true
+            shasum -a 256 artifacts/kernel.macho | tee artifacts/kernel.macho.sha256
+          fi
+          if [ -f UniXNU/out/uke/tree/build/sheng-source-storage/root-policies.bin ]; then
+            cp UniXNU/out/uke/tree/build/sheng-source-storage/root-policies.bin artifacts/
+          fi
+          cp -R UniXNU/out/uke/logs artifacts/logs 2>/dev/null || true
+          ls -lh artifacts/
+
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: muyu-ipados27-kernel
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
