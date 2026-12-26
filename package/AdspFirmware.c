@@ -15,6 +15,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/locks.h>
 #include <libkern/crypto/sha2.h>
+#include <pexpert/pexpert.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
 #include "nw_wcn6750_qmi.h"
@@ -65,7 +66,11 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
 
 static int mountPartition(void)
 {
-    static const char *const names[] = {"modem_a", "modem_b"};
+    static const char *const namesA[] = {"modem_a", "modem_b"};
+    static const char *const namesB[] = {"modem_b", "modem_a"};
+    char slot[8] = "";
+    const int preferB = PE_parse_boot_argn("modem-slot", slot, sizeof slot) && (slot[0] == 'b' || slot[0] == 'B');
+    const char *const *const names = preferB ? namesB : namesA;
     if (gVolume) return 0;
     if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
     struct partition *p = IOMallocType(struct partition);
@@ -84,6 +89,10 @@ static int mountPartition(void)
         if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
         p->cached = UINT64_MAX;
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+        if (!rc) {
+            printf("UKE FW: mounted %s (ro) lun=%u first=%llu blocks=%llu\n",
+                   names[i], p->lun, (unsigned long long)p->first, (unsigned long long)blocks);
+        }
     }
     if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
     gVolume = v;

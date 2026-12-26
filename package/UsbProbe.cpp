@@ -33,9 +33,23 @@ bool loadUsbClasses() {
     const auto host = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
     qcom_dwc3_host_load(static_cast<int>(host));
     native_usb_stats[46] = static_cast<uint32_t>(host);
-    return (host == kOSReturnSuccess || host == kOSKextReturnStartStopError) &&
+    const bool ready = (host == kOSReturnSuccess || host == kOSKextReturnStartStopError) &&
         hasClass("AppleUSBXDCI") &&
         hasClass("AppleUSBXHCI");
+    if (ready) {
+        static const char *const kStorageKexts[] = {
+            "com.apple.driver.usb.AppleUSBHub",
+            "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+            "com.apple.iokit.IOSCSIArchitectureModelFamily",
+            "com.apple.iokit.IOUSBMassStorageDriver",
+            "com.apple.iokit.IOSCSIBlockCommandsDevice",
+        };
+        for (const char *id : kStorageKexts) {
+            const auto rc = OSKextLoadKextWithIdentifier(id);
+            IOLog("[usb] preload %s rc=%08x\n", id, static_cast<uint32_t>(rc));
+        }
+    }
+    return ready;
 }
 
 void probe(void *, wait_result_t) {
@@ -63,6 +77,8 @@ void probe(void *, wait_result_t) {
 extern "C" void uke_usb_probe() {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("usb", &enabled, sizeof(enabled)) || !enabled) return;
+    static uint32_t gUsbProbeStarted = 0;
+    if (__atomic_exchange_n(&gUsbProbeStarted, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(probe, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

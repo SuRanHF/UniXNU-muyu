@@ -1289,6 +1289,10 @@ void cableChanged(int lane = -1) {
 }
 void forceHostThread(void *seconds, wait_result_t) {
     IOSleep((uint32_t)reinterpret_cast<uintptr_t>(seconds) * 1000);
+    if (gUcsi.status_valid && gUcsi.connected && gRoleApplied == kRoleHost) {
+        printf("[usb otg] usb-host fallback skipped: UCSI host already active\n");
+        return;
+    }
     gForceHost = true;
     cableChanged();
     // usb-back=<seconds in the host role>: then what the cable says, for an unattended run of the way back.
@@ -1623,7 +1627,7 @@ void hostStats() {
     OSSafeReleaseNULL(hid);
     OSSafeReleaseNULL(hidMatch);
     static uint32_t lastCount = ~0u, lastHid = ~0u, lastPort1 = ~0u, lastPort2 = ~0u;
-    if (sample == 0 || count != lastCount || hidCount != lastHid ||
+    if (sample < 12 || count != lastCount || hidCount != lastHid ||
         native_usb_stats[49] != lastPort1 || native_usb_stats[50] != lastPort2) {
         lastCount = count;
         lastHid = hidCount;
