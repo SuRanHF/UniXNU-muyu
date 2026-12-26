@@ -58,6 +58,14 @@ jobs:
           git -C .cache/mesa-work fetch --depth 1 origin "$MESA_COMMIT"
           git -C .cache/mesa-work checkout --detach FETCH_HEAD
 
+      - name: Cache Mesa compiler archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/build/native-metal-mesa-ios27-production
+            UniXNU/.cache/native-metal-mesa-*
+          key: muyu-native-metal-mesa-v1-${{ hashFiles('UniXNU/drivers/NativeMetal/manifests/mesa_pin.json') }}
+
       - name: Build NativeMetal iPadOS 27 bundle & pack gpuaddon.bin
         working-directory: UniXNU
         run: |
@@ -67,9 +75,70 @@ jobs:
           fi
           BISON_BIN="$(brew --prefix bison)/bin"
           echo "Using bison: $("$BISON_BIN/bison" --version | head -n 1)"
-          export PATH="$BISON_BIN:$PWD/.cache/mesa-venv/bin:$PATH"
+
+          # Install Rust 1.98.0 with rust-src (for -Z build-std) and llvm-tools (for prebuilt llvm-objcopy)
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src --component llvm-tools
+          LLVM_TOOLS_DIR="$(find "$HOME/.rustup/toolchains" -path '*1.98.0*/lib/rustlib/*/bin' -type d | head -n 1)"
+          if [ -z "$LLVM_TOOLS_DIR" ] || [ ! -x "$LLVM_TOOLS_DIR/llvm-objcopy" ]; then
+            echo "ERROR: llvm-objcopy not found in rustup 1.98.0 llvm-tools" >&2
+            exit 1
+          fi
+          export PATH="$LLVM_TOOLS_DIR:$BISON_BIN:$PWD/.cache/mesa-venv/bin:$PATH"
+          echo "Using llvm-objcopy: $(command -v llvm-objcopy)"
+
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "Using iPhoneOS SDK: $SDK"
+
+          # Build a lightweight symlink overlay link-sdk that adds IOGPU.tbd if Xcode's public SDK omits PrivateFrameworks/IOGPU.framework
+          LINK_SDK="/tmp/muyu-ios-link-sdk"
+          rm -rf "$LINK_SDK"
+          python3 - "$SDK" "$LINK_SDK" <<'PY'
+          import os, pathlib, sys
+          sdk = pathlib.Path(sys.argv[1])
+          dst = pathlib.Path(sys.argv[2])
+          dst.mkdir(parents=True, exist_ok=True)
+          for item in sdk.iterdir():
+              if item.name == 'System':
+                  continue
+              os.symlink(item, dst / item.name)
+          sys_dst = dst / 'System'
+          sys_dst.mkdir()
+          for item in (sdk / 'System').iterdir():
+              if item.name == 'Library':
+                  continue
+              os.symlink(item, sys_dst / item.name)
+          lib_dst = sys_dst / 'Library'
+          lib_dst.mkdir()
+          for item in (sdk / 'System/Library').iterdir():
+              if item.name == 'PrivateFrameworks':
+                  continue
+              os.symlink(item, lib_dst / item.name)
+          pf_src = sdk / 'System/Library/PrivateFrameworks'
+          pf_dst = lib_dst / 'PrivateFrameworks'
+          pf_dst.mkdir()
+          if pf_src.is_dir():
+              for item in pf_src.iterdir():
+                  os.symlink(item, pf_dst / item.name)
+          if not (pf_dst / 'IOGPU.framework').exists():
+              iogpu = pf_dst / 'IOGPU.framework'
+              iogpu.mkdir()
+              (iogpu / 'IOGPU.tbd').write_text(
+                  "--- !tapi-tbd\n"
+                  "tbd-version:     4\n"
+                  "targets:         [ arm64-ios, arm64e-ios ]\n"
+                  "install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU'\n"
+                  "exports:\n"
+                  "  - targets:         [ arm64-ios, arm64e-ios ]\n"
+                  "    objc-classes:    [ IOGPUMetalDevice ]\n"
+                  "...\n"
+              )
+              print('Staged PrivateFrameworks/IOGPU.framework/IOGPU.tbd in link-sdk overlay')
+          else:
+              print('SDK already contains PrivateFrameworks/IOGPU.framework')
+          iokit_tbd = sdk / 'System/Library/Frameworks/IOKit.framework/IOKit.tbd'
+          print('IOKit.tbd exists:', iokit_tbd.exists())
+          PY
+
           # Xcode 26.6's iPhoneOS SDK predates iOS 27's MTLForwardProgressUsage enum; add a minimal compatibility typedef if absent.
           python3 - <<'PY'
           import pathlib, subprocess
@@ -85,7 +154,7 @@ jobs:
           PY
           python3 scripts/build-native-metal-ios27.py \
             --header-sdk "$SDK" \
-            --link-sdk "$SDK" \
+            --link-sdk "$LINK_SDK" \
             --jobs 4
 
           mkdir -p out/native-metal
