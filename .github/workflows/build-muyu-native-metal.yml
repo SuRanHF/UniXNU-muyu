@@ -62,7 +62,12 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          export PATH="$PWD/.cache/mesa-venv/bin:$PATH"
+          if [ ! -x "$(brew --prefix bison 2>/dev/null || echo /nonexistent)/bin/bison" ]; then
+            brew install bison
+          fi
+          BISON_BIN="$(brew --prefix bison)/bin"
+          echo "Using bison: $("$BISON_BIN/bison" --version | head -n 1)"
+          export PATH="$BISON_BIN:$PWD/.cache/mesa-venv/bin:$PATH"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "Using iPhoneOS SDK: $SDK"
           python3 scripts/build-native-metal-ios27.py \
