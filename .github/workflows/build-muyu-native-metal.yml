@@ -70,6 +70,19 @@ jobs:
           export PATH="$BISON_BIN:$PWD/.cache/mesa-venv/bin:$PATH"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "Using iPhoneOS SDK: $SDK"
+          # Xcode 26.6's iPhoneOS SDK predates iOS 27's MTLForwardProgressUsage enum; add a minimal compatibility typedef if absent.
+          python3 - <<'PY'
+          import pathlib, subprocess
+          sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+          mtl_headers = list((pathlib.Path(sdk) / 'System/Library/Frameworks/Metal.framework/Headers').glob('*.h'))
+          has_fpu = any('MTLForwardProgressUsage' in h.read_text(errors='ignore') for h in mtl_headers)
+          if not has_fpu:
+              mm = pathlib.Path('drivers/NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+              src = mm.read_text()
+              if 'typedef NSUInteger MTLForwardProgressUsage;' not in src:
+                  mm.write_text('#import <Foundation/Foundation.h>\ntypedef NSUInteger MTLForwardProgressUsage;\n' + src)
+                  print('Injected MTLForwardProgressUsage compatibility typedef for Xcode 26.6 SDK')
+          PY
           python3 scripts/build-native-metal-ios27.py \
             --header-sdk "$SDK" \
             --link-sdk "$SDK" \
