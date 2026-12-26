@@ -140,18 +140,36 @@ try:
                                                            '-noautofsck', '-plist', str(plain)]))
         entities = attached['system-entities']
         whole = [e['dev-entry'] for e in entities if e.get('content-hint') == 'GUID_partition_scheme']
-        if len(whole) != 1:
-            raise SystemExit('Require one whole virtual media mapping')
-        detach = whole[0]
-        info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', whole[0]]))
-        if info.get('BusProtocol') != 'Disk Image' or info.get('Writable') is not False or info.get('DeviceNode') != whole[0]:
-            raise SystemExit('Only the actual read-only Disk Image is accepted')
-        image_bytes = info['TotalSize']
-        disk = Path('/dev/r' + Path(whole[0]).name)
-        if not stat.S_ISCHR(disk.stat().st_mode):
-            raise SystemExit('Require the verified virtual-media raw character device')
-        read_raw = lambda: disk.open('rb', buffering=1 << 20)
-        host_note = 'Disk Image'
+        if len(whole) == 1:
+            detach = whole[0]
+            info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', whole[0]]))
+            if info.get('BusProtocol') != 'Disk Image' or info.get('Writable') is not False or info.get('DeviceNode') != whole[0]:
+                raise SystemExit('Only the actual read-only Disk Image is accepted')
+            image_bytes = info['TotalSize']
+            disk = Path('/dev/r' + Path(whole[0]).name)
+            if not stat.S_ISCHR(disk.stat().st_mode):
+                raise SystemExit('Require the verified virtual-media raw character device')
+            read_raw = lambda: disk.open('rb', buffering=1 << 20)
+            host_note = 'Disk Image'
+        else:
+            for e in entities:
+                if e.get('dev-entry'):
+                    subprocess.run(['hdiutil', 'detach', e['dev-entry'], '-force'], capture_output=True)
+                    break
+            with plain.open('rb') as f:
+                f.seek(max(0, plain.stat().st_size - 512))
+                is_udif = f.read(4) == b'koly'
+            if is_udif:
+                sys.path.insert(0, str(args.core.resolve() / 'scripts'))
+                from unixnu import udif
+                image = udif.Image(plain)
+                image_bytes = image.size
+                read_raw = lambda: BlocksReader(image.blocks())
+                host_note = 'Disk Image (UDIF via udif.py)'
+            else:
+                image_bytes = plain.stat().st_size
+                read_raw = lambda: plain.open('rb', buffering=1 << 20)
+                host_note = 'Raw Disk Image'
     else:
         sys.path.insert(0, str(args.core.resolve() / 'scripts'))
         from unixnu import udif

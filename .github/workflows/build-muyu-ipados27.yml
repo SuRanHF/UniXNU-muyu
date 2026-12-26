@@ -244,13 +244,16 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p "$HOME/.local/bin" /tmp/glsl
           GLSL_URL=$(curl -fsSL https://api.github.com/repos/KhronosGroup/glslang/releases/latest \
             | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if 'macos-universal-release.tar.gz' in a['name']))")
           echo "Downloading $GLSL_URL"
-          curl -fsSL "$GLSL_URL" | tar -xz -C "$HOME/.local" --strip-components=0 bin/glslangValidator || \
-            (mkdir -p /tmp/glsl && curl -fsSL "$GLSL_URL" | tar -xz -C /tmp/glsl && cp "$(find /tmp/glsl -name glslangValidator -type f | head -n 1)" "$HOME/.local/bin/glslangValidator")
-          chmod +x "$HOME/.local/bin/glslangValidator"
+          curl -fsSL "$GLSL_URL" | tar -xz -C /tmp/glsl
+          find /tmp/glsl -maxdepth 4 -type f -perm +111 -exec cp -a {} "$HOME/.local/bin/" \;
+          if [ ! -x "$HOME/.local/bin/glslangValidator" ] && [ -x "$HOME/.local/bin/glslang" ]; then
+            ln -sf "$HOME/.local/bin/glslang" "$HOME/.local/bin/glslangValidator"
+          fi
+          ls -la "$HOME/.local/bin/"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/glslangValidator" --version || true
           python3 -m venv .cache/mesa-venv
