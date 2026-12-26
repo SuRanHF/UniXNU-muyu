@@ -21,7 +21,7 @@ env:
 jobs:
   kernel:
     name: Prelink muyu iPadOS 27.0.1 Kernel
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 240
     env:
       MUYU_SENTINEL_FW: '1'
@@ -42,18 +42,44 @@ jobs:
           path: UniXNU
           submodules: recursive
 
-      - name: Restore Homebrew cache
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-ipados27-${{ runner.os }}-v1
-          restore-keys: brew-ipados27-${{ runner.os }}-
-
-      - name: Install host tools
+      - name: Install host tools (fast zero-LLVM-compile setup on macos-26-intel)
         run: |
-          brew install cmake ninja unifdef llvm mtools dtc
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          # Prebuilt llvm-objcopy / llvm-nm / llvm-ar / llvm-readobj via rustup llvm-tools (~5s, no Homebrew LLVM compile)
+          rustup toolchain install 1.98.0 --profile minimal --component llvm-tools
+          LLVM_TOOLS_DIR="$(find "$HOME/.rustup/toolchains" -path '*1.98.0*/lib/rustlib/*/bin' -type d | head -n 1)"
+          if [ -z "$LLVM_TOOLS_DIR" ] || [ ! -x "$LLVM_TOOLS_DIR/llvm-objcopy" ]; then
+            echo "ERROR: llvm-objcopy missing in rustup llvm-tools" >&2
+            exit 1
+          fi
+          echo "$LLVM_TOOLS_DIR" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.local/bin"
+          if [ -x "$LLVM_TOOLS_DIR/rust-lld" ] && ! command -v ld.lld >/dev/null 2>&1; then
+            ln -sf "$LLVM_TOOLS_DIR/rust-lld" "$HOME/.local/bin/ld.lld"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$LLVM_TOOLS_DIR:$PATH"
+
+          # Ensure cmake, ninja, unifdef, dtc are available quickly
+          for tool in cmake ninja; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              python3 -m pip install --break-system-packages --quiet "$tool"
+            fi
+          done
+          if ! command -v unifdef >/dev/null 2>&1; then
+            if [ -x "$(xcrun -f unifdef 2>/dev/null || true)" ]; then
+              mkdir -p "$HOME/.local/bin"
+              ln -sf "$(xcrun -f unifdef)" "$HOME/.local/bin/unifdef"
+              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            else
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+          if ! command -v dtc >/dev/null 2>&1; then
+            brew install dtc || true
+          fi
+          echo "Tools: llvm-objcopy=$(command -v llvm-objcopy) cmake=$(command -v cmake) ninja=$(command -v ninja) unifdef=$(command -v unifdef || xcrun -f unifdef) dtc=$(command -v dtc || echo none)"
           sw_vers
           xcodebuild -version
 
