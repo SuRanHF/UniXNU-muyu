@@ -57,12 +57,16 @@ jobs:
               source = lock[name]
               directory = component / 'deps' / name
               if not directory.exists():
-                  subprocess.run(['git', 'clone', '--depth', '1', '--branch', source['ref'],
-                                  '--no-checkout', source['url'], str(directory)], check=True)
+                  directory.mkdir(parents=True, exist_ok=True)
+                  subprocess.run(['git', '-C', str(directory), 'init'], check=True)
+                  subprocess.run(['git', '-C', str(directory), 'remote', 'add', 'origin', source['url']], check=True)
               subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'init', '--no-cone'], check=True)
-              subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', source['commit']], check=True)
               subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
                              input='\n'.join(source['paths']) + '\n', text=True, check=True)
+              r = subprocess.run(['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', source['commit']])
+              if r.returncode != 0:
+                  subprocess.run(['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', source['ref']], check=True)
+              subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', source['commit']], check=True)
               head = subprocess.check_output(['git', '-C', str(directory), 'rev-parse', 'HEAD'], text=True).strip()
               if head != source['commit']:
                   raise SystemExit(f'{name}: expected {source["commit"]}, found {head}')
