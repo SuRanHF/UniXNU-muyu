@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   wifi-userspace:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Check out UniXNU-uke (public board scripts)
