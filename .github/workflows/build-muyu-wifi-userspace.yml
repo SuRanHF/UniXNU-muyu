@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Allenwdk/UniXNU
-          ref: uke
+          ref: main
           path: UniXNU
 
       - name: Check out Ath12kWifi
@@ -137,16 +137,26 @@ jobs:
       - name: Fetch 24A446 OS image and build Apple-verified launchd cache
         run: |
           set -euo pipefail
-          (cd UniXNU && ./unixnu ipsw fetch OS -D ../UniXNU-uke)
+          command -v ipsw >/dev/null || brew install blacktop/tap/ipsw
           python3 - <<'PY'
-          import plistlib, subprocess
+          import plistlib, subprocess, sys, tomllib
           from pathlib import Path
 
-          dmgs = sorted(Path('UniXNU/out/ipsw').rglob('*.dmg'), key=lambda p: p.stat().st_size, reverse=True)
-          if not dmgs:
-              raise SystemExit('no OS dmg fetched from IPSW')
-          dmg = dmgs[0]
-          print('Attaching OS DMG:', dmg, f'({dmg.stat().st_size:,} B)')
+          sys.path.insert(0, str(Path('UniXNU/scripts').resolve()))
+          from unixnu import ipsw as unixnu_ipsw
+
+          profile = tomllib.loads(Path('UniXNU/profiles/os/ipados-27.0.1-24A446/profile.toml').read_text())
+          class MiniCtx:
+              def __init__(self, board, out_root):
+                  self.board = board
+                  self.out_root = out_root
+              def option_text(self, *names):
+                  return None
+
+          ctx = MiniCtx(profile, Path('UniXNU/out').resolve())
+          source = unixnu_ipsw.Ipsw(ctx)
+          dmg = source.disk_image('OS')
+          print('Attaching decrypted OS DMG:', dmg, f'({dmg.stat().st_size:,} B)')
           out = subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse', '-plist', str(dmg)])
           info = plistlib.loads(out)
           dev_entry = None
