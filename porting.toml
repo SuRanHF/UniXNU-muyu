@@ -2,9 +2,9 @@ schema_version = 1
 
 [device]
 name = "uke"
-soc = "SM7675"
+soc = "SM8635"
 os_profile = "macos-27.3-uke"
-summary = "Xiaomi Pad 7 (SM7675/cliffs) port: format-2 repository migration verified by from-scratch kernel builds; the shared patch set is fully upstream-aligned (73 patches, four-layer chain); the bring-up runs through GPU mode 9, a real on-screen UI and touch scanning, with host-only migration verification on 2026-10-28. On 2026-11-11 the board moved to a fork-owned thin macOS 27.3 (26C5035r) profile, `macos-27.3-uke`; the areas below still describe measurements taken on the macOS 26.5.2 (25F84) profile unless an entry says otherwise."
+summary = "Xiaomi Pad 7 Pro (muyu, SM8635) uses the uke kit and the macos-27.3-uke profile (26C5035r). Unless explicitly identified as muyu results, the measurements below belong to the original Xiaomi Pad 7 (uke, SM7675) port on macOS 26.5.2 (25F84) or the profile stated in each entry."
 
 [[area]]
 id = "configuration"
@@ -233,17 +233,20 @@ evidence = [
 
 [[area]]
 id = "network"
-status = "not-applicable"
-components = []
-paths = ["board.toml"]
-inputs = ["The board has no network driver in this port."]
-configuration = ["No network component is selected; the kernel runs with IF_HEADLESS."]
-procedure = ["Nothing to run."]
-findings = ["The port boots and tests over serial and the local display only."]
-completion = ["Out of scope: no network bring-up is planned for the first boot target."]
-limits = ["Wi-Fi and Bluetooth are not in scope; the catalog lists Ath12kWifi for boards that need it."]
-next_action = ["Revisit if userland networking becomes a goal."]
-evidence = []
+status = "implemented"
+components = ["Ath12kWifi"]
+paths = ["board.toml", "feeds.toml", "drivers/Ath12kWifi/**", "package/Wifi*.cpp"]
+inputs = ["The board's Ath12kWifi selection and local feed."]
+configuration = ["feeds.toml maps Ath12kWifi to drivers/Ath12kWifi."]
+procedure = ["Compare the components.include entry in board.toml with its source in feeds.toml."]
+findings = ["muyu: the board selects the Wi-Fi component. The original headless first-boot scope no longer describes this configuration."]
+completion = ["Record association and data transfer on muyu with a known build."]
+limits = ["Component selection alone does not establish connectivity on muyu."]
+next_action = ["Collect device evidence for the selected Wi-Fi stack."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "components.include selects Ath12kWifi" },
+  { kind = "source", reference = "feeds.toml", result = "Ath12kWifi uses the board's local driver tree" },
+]
 
 [[area]]
 id = "audio"
@@ -282,7 +285,7 @@ evidence = [
 id = "packaging"
 status = "host-verified"
 components = ["DarwinBoot", "XnuPrelink", "VerifiedRoot"]
-paths = ["board.toml", "scripts/build-session-image.sh", "scripts/package.sh", ".github/workflows/package.yml"]
+paths = ["board.toml", "scripts/build-session-image.sh", "scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/build-data-seed.yml"]
 inputs = ["Stock vendor_boot DTB with the board's dtb_node patches (splash reservation, payload at 0x1000000).",
   "Trust cache bundle and the recorded Data seed.",
   "The UniXNU checkout as a sibling of this repository (board.toml [package] unixnu = ../UniXNU), the SM7675 SoC layer as another sibling (feeds.toml sm7675 local = ../UniXNU-sm7675-common) and the uefi-uke firmware checkout as a third (--uefi ../uefi-uke)."]
@@ -294,7 +297,8 @@ procedure = ["./unixnu build payload --kernel kernel.macho --unique-chip-id HEX 
   "./unixnu bootimg --uefi ../uefi-uke --dtb ../uke-port/data/vendor_boot.dtb --ramdisk none -D ../UniXNU-uke-format2",
   "scripts/package.sh --check --os macos-27.3-uke   # deps, preflight and the patch series, no build",
   "scripts/package.sh --check --os macos-27.3-26C5035r"]
-findings = ["The v4 header parsing and the existing-/chosen fdtput tolerance stay board-side; upstream expects a fresh /chosen.",
+findings = ["muyu: build-data-seed.yml defaults to a 64 GiB logical APFS Data container. Check the target layout separately for root, boot, metadata and reserved space.",
+  "The v4 header parsing and the existing-/chosen fdtput tolerance stay board-side; upstream expects a fresh /chosen.",
   "payload.img and boot.img build on Linux; userdata imaging and skip-setup still need macOS.",
   "Adopted the official pipeline (docs/porting/packaging.md): scripts/package.sh is the fixed template copied unchanged, and the board adds [package] and [package.defconfig] only. --check on 2026-11-11 resolved 144 patches for macos-27.3-uke (uke-macos_defconfig) and 110 for macos-27.3-26C5035r (uke_defconfig), both exit 0.",
   "The deps step settled two values board.toml had recorded as inherited: the 26C5035r manifest does carry Cryptex1,AppTrustCache (extracted as Firmware/141-22106-021.dmg.trustcache), and the KernelCache member decompresses to 124,518,400 bytes whose sha256 is exactly the pinned d1003b51... (Mach-O cputype 0x100000c, cpusubtype 0xc0000002, i.e. arm64e). The 'INHERITED, NOT MEASURED HERE' note above that pin in board.toml is therefore obsolete.",
