@@ -212,6 +212,17 @@ jobs:
             --jobs 4
 
           mkdir -p out/native-metal
+          xcrun --sdk iphoneos clang \
+            -target arm64e-apple-ios27.0 -isysroot "$LINK_SDK" \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -dynamiclib \
+            scripts/appsync/BacklightMode.m \
+            "$GITHUB_WORKSPACE/muyu-patches/package/UkeBrightnessTransactions.m" \
+            -framework Foundation \
+            -install_name /usr/lib/UniXNUBacklight.dylib \
+            -Wl,-compatibility_version,1 -Wl,-current_version,1 \
+            -o out/native-metal/UniXNUBacklight.dylib
+          cp -f scripts/appsync/LICENSE out/native-metal/UniXNUBacklight.COPYING
+          ls -la out/native-metal/UniXNUBacklight.dylib out/native-metal/UniXNUBacklight.COPYING
           python3 - <<'PY'
           import importlib.util, json, pathlib, shutil
           spec = importlib.util.spec_from_file_location('addon', 'scripts/addon-add-dir.py')
