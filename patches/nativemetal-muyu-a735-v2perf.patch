@@ -1,0 +1,277 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index df18c25..0adb7f3 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -243,6 +243,10 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
+ 
+ bool mkdir_p(const std::string &path) {
+     if (path.empty()) return false;
++    struct stat fast_st{};
++    if (::stat(path.c_str(), &fast_st) == 0) {
++        return S_ISDIR(fast_st.st_mode);
++    }
+     std::string cur;
+     size_t start = 0;
+     if (path[0] == '/') {
+@@ -255,13 +259,15 @@ bool mkdir_p(const std::string &path) {
+         if (slash > start) {
+             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+             cur.append(path, start, slash - start);
+-            if (::mkdir(cur.c_str(), 0755) == 0) {
++            struct stat st{};
++            if (::stat(cur.c_str(), &st) == 0) {
++                if (!S_ISDIR(st.st_mode)) return false;
++            } else if (::mkdir(cur.c_str(), 0755) == 0) {
+                 struct stat dst{};
+                 if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
+                     (void)::chmod(cur.c_str(), 0755);
+                 }
+             } else if (errno != EEXIST) {
+-                struct stat st{};
+                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+             }
+         }
+@@ -284,7 +290,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
+ }
+ 
+ bool fsync_fd(int fd) {
+-#ifdef F_FULLFSYNC
++#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+     return ::fsync(fd) == 0;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 6a08fc8..c181bf7 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1226,7 +1226,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.last_dbias_valid = false;
+                 pstate.last_pf_valid = false;
+                 pstate.last_vi_valid = false;
+-                const bool adaptive_z = dst_writer.chip_id() != NM_ADRENO732_CHIP_ID;
++                const bool adaptive_z = true;
+                 if (pstate.lrz.active || (adaptive_z && pstate.has_depth_plane && !pstate.ds_is_s8_only)) {
+                     pstate.lrz.pipe_force_late_z =
+                         pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
+@@ -3543,7 +3543,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // when scissor_clip.active is true (full-screen or sub-rect draw scissors).
+                         NmA740VscPlan vsc_plan{};
+                         const bool vsc_bo_ready =
+-                            limits.chip_id != NM_ADRENO732_CHIP_ID &&
+                             !hw_vsc_disabled() &&
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
+@@ -3699,7 +3698,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
+                             (pass_draw_count >= 32u);
+                         const bool a732_3d_multitile_demote =
+-                            is_a732 && !sPreferGmemTiled1x &&
++                            is_a732 && !vsc_eligible_base && !sPreferGmemTiled1x &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !is_fb_fetch_pass && !scissor_clip.active &&
+                             (gmem_active_tiles > 1u) &&
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 44e72c6..123494e 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -714,7 +714,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+-    if (chip_id() == NM_ADRENO732_CHIP_ID || fast_sync_disabled()) {
++    if (fast_sync_disabled()) {
+         return emit_a740_barrier(true, true, true);
+     }
+     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
+@@ -773,8 +773,7 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                             uint32_t src_stages, uint32_t dst_stages,
+                                             uint32_t resource_hints, bool force_full_clean) {
+-    const bool fast_sync = !force_full_clean &&
+-        chip_id() != NM_ADRENO732_CHIP_ID && !fast_sync_disabled();
++    const bool fast_sync = !force_full_clean && !fast_sync_disabled();
+     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
+     if (log_fast_sync_enabled()) {
+         if (src_stages == 0u || dst_stages == 0u) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index ede2ab8..2dc4230 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2189,7 +2189,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .frag_writes_sampmask = valid_regid(fs_smask_regid),
+         .frag_writes_stencilref = valid_regid(stencilref_regid),
+     );
+-    const bool adaptive_z = writer.chip_id() != NM_ADRENO732_CHIP_ID;
++    const bool adaptive_z = true;
+     const bool force_late_z =
+         (link_ext && (link_ext->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u) ||
+         valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid) ||
+@@ -3568,7 +3568,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+     // Dynamic DEPTH_PLANE_CNTL (exact Mesa tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:8327-8410):
+     // Upgrade discard/kill / alpha-to-coverage draws from A6XX_LATE_Z to A6XX_EARLY_Z_LATE_Z on A7XX
+     // when legal so both Early-LRZ and Early-Z reject occluded fragments while depth/stencil still write late.
+-    if (!sDisableLrzV126 && writer.chip_id() != NM_ADRENO732_CHIP_ID &&
++    if (!sDisableLrzV126 &&
+         lrz.has_depth_plane && !lrz.ds_is_s8_only) {
+         const bool ds_test_enable = z_test || sten;
+         const bool fs_kill = lrz.pipe_fs_kill_fragments || lrz.pipe_alpha_to_coverage;
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 08f33af..667c4b1 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -7985,7 +7985,7 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
+ 
+     const char *disable_fast_sync = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+     for (const uint32_t chip_id : {NM_ADRENO732_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+-        const bool fast_sync = chip_id != NM_ADRENO732_CHIP_ID &&
++        const bool fast_sync =
+             !(disable_fast_sync && disable_fast_sync[0] != '\0' && disable_fast_sync[0] != '0');
+         const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+         nm::pm4::IbLimits lim{};
+@@ -13722,12 +13722,13 @@ void test_occlusion_queries() {
+         const Pm4Stats st = scan_res(r_with_cfg);
+         assert(st.sample_cntl_writes == 0u && st.zpass_begin == 0u && st.zpass_end == 0u);
+         assert(st.mem_write_zero_scratch == 0u && st.m2m_1src == 0u && st.cond_write5 == 0u);
+-        // Non-OQ A2C/SampleShading PSO MUST stay A6XX_EARLY_Z (no non-OQ perf degradation).
++        // PR #69 (Mesa Turnip correctness): A2C / SampleShading PSOs emit A6XX_LATE_Z on bind
++        // so alpha-to-coverage discards cannot pollute Early-Z depth writes.
+         bool saw_late_z = false;
+         for (uint32_t zv : st.depth_plane_zmodes) {
+             if ((zv & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z) saw_late_z = true;
+         }
+-        assert(!saw_late_z);
++        assert(saw_late_z);
+         nm_pm4_a740_result_free(&r_none);
+         nm_pm4_a740_result_free(&r_with_cfg);
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0e6c1cf..2cfd1f9 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -441,6 +441,18 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+     BOOL isDir = NO;
+     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+     if (!exists) {
++        // Skip createDirectoryAtPath when the nearest existing ancestor is not writable
++        // (avoids noisy Seatbelt file-write-create denials in containerized iOS apps).
++        NSString *parent = [dir stringByDeletingLastPathComponent];
++        while (parent.length > 1 && ![fm fileExistsAtPath:parent]) {
++            NSString *next = [parent stringByDeletingLastPathComponent];
++            if ([next isEqualToString:parent]) break;
++            parent = next;
++        }
++        const char *parentPath = parent.fileSystemRepresentation;
++        if (parentPath && parentPath[0] != '\0' && ::access(parentPath, W_OK | X_OK) != 0) {
++            return NO;
++        }
+         // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
+         // which Seatbelt profiles like Chromium gpu.sb deny (file-write-mode).
+         NSError *mkErr = nil;
+@@ -490,11 +502,26 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+                                                       length:strlen(darwinCacheBuf)];
+     }
+ 
++    NSCharacterSet *badIdChars = [NSCharacterSet characterSetWithCharactersInString:@"/ \t\r\n\v\f"];
+     NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+     if (bundleId.length > 0 &&
+-        ([bundleId containsString:@"/"] || [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
++        ([bundleId rangeOfCharacterFromSet:badIdChars].location != NSNotFound ||
++         [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
+         bundleId = nil;
+     }
++#if !TARGET_OS_OSX
++    if (bundleId.length == 0) {
++        const char *prog = getprogname();
++        if (prog && prog[0] != '\0') {
++            NSString *progStr = [NSString stringWithUTF8String:prog];
++            if (progStr.length > 0 &&
++                [progStr rangeOfCharacterFromSet:badIdChars].location == NSNotFound &&
++                ![progStr isEqualToString:@"."] && ![progStr isEqualToString:@".."]) {
++                bundleId = [NSString stringWithFormat:@"com.apple.%@", progStr];
++            }
++        }
++    }
++#endif
+ 
+     auto tryDir = ^BOOL(NSString *dir, const char *probePrefix, BOOL isMetalNaming) {
+         if (!dir || dir.length == 0) return NO;
+@@ -510,6 +537,55 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+         return NO;
+     };
+ 
++#if !TARGET_OS_OSX
++    // On iOS, prefer bundle-scoped Metal shader cache (both com.apple.metal and com.apple.metalfe,
++    // matching iOS 27 Seatbelt grants for apps and daemons like cameracaptured) and process-private
++    // NSTemporaryDirectory() before top-level DARWIN_USER_CACHE_DIR or ~/Library/Caches.
++    if (darwinCache.length > 0 && metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
++        if (bundleId.length > 0) {
++            NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
++                                      stringByAppendingPathComponent:@"com.apple.metal"]
++                                     stringByAppendingPathComponent:subName];
++            if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
++            NSString *bundleMetalFe = [[[darwinCache stringByAppendingPathComponent:bundleId]
++                                        stringByAppendingPathComponent:@"com.apple.metalfe"]
++                                       stringByAppendingPathComponent:subName];
++            if (tryDir(bundleMetalFe, metalSandboxPrefix, YES)) return bundleMetalFe;
++        }
++        NSString *rootMetal = [[darwinCache stringByAppendingPathComponent:@"com.apple.metal"]
++                               stringByAppendingPathComponent:subName];
++        if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
++        NSString *rootMetalFe = [[darwinCache stringByAppendingPathComponent:@"com.apple.metalfe"]
++                                 stringByAppendingPathComponent:subName];
++        if (tryDir(rootMetalFe, metalSandboxPrefix, YES)) return rootMetalFe;
++    }
++    NSString *iosTmp = NSTemporaryDirectory();
++    if (iosTmp.length > 0) {
++        NSString *normTmp = [iosTmp stringByStandardizingPath];
++        const BOOL isSharedVarTmp =
++            [normTmp isEqualToString:@"/var/tmp"] ||
++            [normTmp isEqualToString:@"/private/var/tmp"];
++        NSString *tmpSubName = isSharedVarTmp
++            ? [NSString stringWithFormat:@"%@-%u", subName, (unsigned)geteuid()]
++            : subName;
++        NSString *dir = [iosTmp stringByAppendingPathComponent:tmpSubName];
++        if (tryDir(dir, nullptr, NO)) return dir;
++        if (allowTempItemsFallback) {
++            NSString *tiDir = [[iosTmp stringByAppendingPathComponent:@"TemporaryItems"]
++                               stringByAppendingPathComponent:tmpSubName];
++            if (tryDir(tiDir, nullptr, NO)) return tiDir;
++        }
++    }
++    if (darwinCache.length > 0 && ![darwinCache hasPrefix:@"/private/var/mobile/Library/Caches"] &&
++        ![darwinCache hasPrefix:@"/var/mobile/Library/Caches"]) {
++        NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
++        if (tryDir(topDir, nullptr, NO)) return topDir;
++    }
++    if (geteuid() == 0) {
++        NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)geteuid()];
++        if (tryDir(varTmp, nullptr, NO)) return varTmp;
++    }
++#else
+     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
+     if (darwinCache.length > 0) {
+         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+@@ -550,8 +626,9 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+             if (tryDir(tiDir, nullptr, NO)) return tiDir;
+         }
+     }
+-    NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
++    NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)geteuid()];
+     if (tryDir(varTmp, nullptr, NO)) return varTmp;
++#endif
+ 
+     if (nm_v2_log_cache_enabled()) {
+         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 4cbac1c..0661141 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8014,7 +8014,7 @@ fn batch_commit_impl(
+                 let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
+                     matches!(std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                 });
+-                if !vsc_disabled && d.chip_id != native_metal_schema::ADRENO732_CHIP_ID {
++                if !vsc_disabled {
+                     let has_rp = prepared.telemetry.sysmem_pass_count > 0
+                         || prepared.telemetry.gmem_pass_count > 0;
+                     let need_vsc_alloc = match g.vsc_bo {

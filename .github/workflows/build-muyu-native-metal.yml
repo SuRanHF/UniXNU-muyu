@@ -12,7 +12,7 @@ env:
   UNIXNU_CORE_REPO: Allenwdk/UniXNU
   UNIXNU_CORE_REF: c0d82c0a52884217aca1e56eecf35453675bf2f9
   NATIVEMETAL_REPO: Allenwdk/NativeMetal
-  NATIVEMETAL_REF: d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d
+  NATIVEMETAL_REF: 6204e70f0a5725962f7c753c9b52c57cff886680
 
 jobs:
   native-metal:
@@ -20,6 +20,11 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
+      - name: Check out muyu patch repository
+        uses: actions/checkout@v4
+        with:
+          path: muyu-patches
+
       - name: Check out UniXNU core
         uses: actions/checkout@v4
         with:
@@ -33,6 +38,12 @@ jobs:
           repository: ${{ env.NATIVEMETAL_REPO }}
           ref: ${{ env.NATIVEMETAL_REF }}
           path: UniXNU/drivers/NativeMetal
+
+      - name: Apply muyu Adreno 735 HW VSC / FastSync / iOS cache perf patch
+        run: |
+          set -euo pipefail
+          git -C UniXNU/drivers/NativeMetal apply "$GITHUB_WORKSPACE/muyu-patches/patches/nativemetal-muyu-a735-v2perf.patch"
+          git -C UniXNU/drivers/NativeMetal diff --stat
 
       - name: Set up Mesa venv, direct glslang 16.7.0, and pinned Mesa commit
         working-directory: UniXNU
