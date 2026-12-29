@@ -1,3 +1,14 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cb2b386..43cc5b4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,5 +16,5 @@ edition = "2024"
+ license = "MIT"
+ 
+ [profile.release]
+-lto = "thin"
++lto = "fat"
+ codegen-units = 1
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 index d5da1e7..8e5834b 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
@@ -1121,6 +1132,52 @@ index 269c1c5..e55b635 100644
          if (fns[i].bitcode_size == 0) { ++skipped_nobc; continue; }
          if (fns[i].stage != NM_AIR_STAGE_VERTEX &&
              fns[i].stage != NM_AIR_STAGE_FRAGMENT &&
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 0cae362..4576e50 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -293,6 +293,17 @@ public:
+     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
+     NmEmitStatus ensure_a740_3d_static_init();
+     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
++    [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
++    void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
++    void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
++    [[nodiscard]] bool sysmem_fast_chain() const { return sysmem_fast_chain_; }
++    void set_sysmem_fast_chain(bool v, uint32_t gras_sc_val = 0u) {
++        sysmem_fast_chain_ = v;
++        if (v) sysmem_fast_gras_sc_ = gras_sc_val;
++    }
++    void set_sysmem_fast_gras_sc(uint32_t gras_sc_val) { sysmem_fast_gras_sc_ = gras_sc_val; }
++    [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
++    void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
+     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+     [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
+     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+@@ -352,6 +363,9 @@ private:
+     SegmentedBatch batch_;
+     bool segment_open_ = false;
+     bool hw_3d_init_emitted_ = false;
++    uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
++    bool sysmem_fast_chain_ = false;
++    uint32_t sysmem_fast_gras_sc_ = 0u;
+     bool in_barrier_emit_ = false;
+     bool barrier_uche_flushed_ = false;
+     bool barrier_ccu_flushed_ = false;
+diff --git a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+index 14f596c..d22f43d 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -27,7 +27,8 @@ extern "C" {
+ #define NM_A740_UBWC_FLAG_HEIGHT_ALIGN   UINT32_C(16)
+ #define NM_A740_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
+ #define NM_A740_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
+-#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0xFF)
++#define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0x1F)
++#define NM_A740_UBWC_UNCOMPRESSED_U32    UINT32_C(0x1F1F1F1F)
+ 
+ typedef struct NmA740Ubwc4Layout {
+     uint32_t block_width;
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
 index 6a08fc8..82991ec 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
@@ -1225,10 +1282,72 @@ index 6a08fc8..82991ec 100644
                                  batch_a740_high_tile_demoted += 1ULL;
                              }
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 44e72c6..123494e 100644
+index 44e72c6..f3132b8 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -714,7 +714,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+@@ -142,6 +142,8 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     segment_open_ = true;
+     hw_3d_init_emitted_ = false;
+     reset_barrier_state();
++    sysmem_mrt_dirty_mask_ = 0xFFu;
++    invalidate_sysmem_fast_chain();
+     current_segment_ib2_dwords_ = 0;
+     seg_bo_index_.reset();
+ 
+@@ -591,6 +593,52 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+     if (count > 0x3FFFu || (count > 0 && !payload)) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++    // Invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
++    // compute dispatch, blit, IB2 call, mode switch, or resolve event (PR #78).
++    switch (opcode) {
++        case CP_SET_MARKER:
++            if (count == 0u || !payload ||
++                (payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) != A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
++                invalidate_sysmem_fast_chain();
++            }
++            break;
++        case CP_EXEC_CS:
++        case CP_EXEC_CS_INDIRECT:
++        case CP_BLIT:
++        case CP_MEMCPY:
++        case CP_MEM_TO_MEM:
++            invalidate_sysmem_fast_chain();
++            break;
++        case CP_INDIRECT_BUFFER:
++            invalidate_sysmem_fast_chain();
++            sysmem_mrt_dirty_mask_ = 0xFFu;
++            break;
++        case CP_SET_MODE:
++            if (count > 0u && payload && payload[0] != 0u) {
++                invalidate_sysmem_fast_chain();
++            }
++            break;
++        case CP_SKIP_IB2_ENABLE_GLOBAL:
++            if (count > 0u && payload && payload[0] != 0u) {
++                invalidate_sysmem_fast_chain();
++            }
++            break;
++        case CP_SET_VISIBILITY_OVERRIDE:
++            if (count > 0u && payload && payload[0] == 0u) {
++                invalidate_sysmem_fast_chain();
++            }
++            break;
++        case CP_EVENT_WRITE7:
++            if (count > 0u && payload) {
++                const uint32_t ev = payload[0] & 0x3Fu;
++                if (ev == CCU_RESOLVE || ev == CCU_END_RESOLVE_GROUP) {
++                    invalidate_sysmem_fast_chain();
++                }
++            }
++            break;
++        default:
++            break;
++    }
+     if (!in_barrier_emit_) {
+         switch (opcode) {
+             case CP_NOP:
+@@ -714,7 +762,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
  }
  
  NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
@@ -1237,7 +1356,7 @@ index 44e72c6..123494e 100644
          return emit_a740_barrier(true, true, true);
      }
      const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
-@@ -773,8 +773,7 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+@@ -773,8 +821,7 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
  NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                              uint32_t src_stages, uint32_t dst_stages,
                                              uint32_t resource_hints, bool force_full_clean) {
@@ -1248,10 +1367,171 @@ index 44e72c6..123494e 100644
      if (log_fast_sync_enabled()) {
          if (src_stages == 0u || dst_stages == 0u) {
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index ede2ab8..2dc4230 100644
+index ede2ab8..1181879 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2189,7 +2189,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -636,11 +636,28 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
+     return emit_sysmem_render_pass_begin_mrt(writer, pl, mask ? resolves : nullptr, mask);
+ }
+ 
++static bool mrt_skip_disabled() {
++    static const bool sDisabled = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_MRT_SKIP");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sDisabled;
++}
++
++static bool sysmem_fast_chain_disabled() {
++    static const bool sDisabled = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_FAST_CHAIN");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sDisabled;
++}
++
+ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                                const NmRenderPassAttachmentDesc *resolve_colors,
+                                                uint32_t resolve_mask,
+                                                bool raster_order_feedback,
+                                                const NmRenderPassAttachmentDesc *sep_stencil) {
++
+     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
+     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -1230,6 +1247,75 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         .sequenced_thread_distribution = DIST_SCREEN_COORD,
+         .ccusinglecachelinesize = 2,
+     );
++    // PR #78/#80: Fast-chain consecutive 1x single-MRT color-only non-layered SYSMEM passes,
++    // refreshing GRAS_CL_ARRAY_SIZE alongside window scissor & MRT0 regs.
++    const bool sysmem_fast_chain_state_ok =
++        !sysmem_fast_chain_disabled() && !mrt_skip_disabled() &&
++        !pl.has_depth_stencil && (samples == 1u) &&
++        (pl.reserved <= 1u) &&
++        (pl.color_count == 1u) && (pl.colors[0].pixel_format != NM_FMT_NONE);
++    const bool use_fast_chain =
++        sysmem_fast_chain_state_ok &&
++        !emitted_clear &&
++        (writer.sysmem_mrt_dirty_mask() == 1u) &&
++        writer.sysmem_fast_chain();
++    if (use_fast_chain) {
++        if (static_cast<uint32_t>(gras_sc.value) != writer.sysmem_fast_gras_sc()) {
++            NmEmitStatus fst = writer.emit_reg32(gras_sc);
++            if (fst != NM_EMIT_OK) return fst;
++            writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
++        }
++        const auto win_tl_fc = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
++        const auto win_br_fc = GRAS_SC_WINDOW_SCISSOR_BR(
++            A7XX, .x = pl.render_width - 1, .y = pl.render_height - 1);
++        const auto &att0 = pl.colors[0];
++        enum a3xx_color_swap sw0{};
++        enum a6xx_2d_ifmt ifmt0{};
++        bool srgb0 = false;
++        const auto hw_fmt0 = map_color_format(att0.pixel_format, sw0, ifmt0, srgb0);
++        const bool ubwc0 = color_is_ubwc[0];
++        const auto tile0 = (ubwc0 || att0.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
++        const enum a3xx_color_swap eff_sw0 = (tile0 != TILE6_LINEAR) ? WZYX : sw0;
++        const uint64_t pixel_va0 = ubwc0 ? (att0.va + color_ubwc[0].pixel_offset) : att0.va;
++        const uint64_t flag_va0 = ubwc0 ? att0.va : 0ULL;
++        const auto info0 = RB_MRT_BUF_INFO(
++            A7XX, 0, .color_format = hw_fmt0, .color_tile_mode = tile0,
++            .color_swap = eff_sw0, .losslesscompen = ubwc0);
++        const auto pitch0 = A6XX_RB_MRT_PITCH(0, .rb_mrt_pitch = att0.stride_bytes);
++        const uint32_t arr_pitch0 = ubwc0
++            ? color_ubwc[0].pixel_layer_size
++            : (att0.layout == NM_LAYOUT_TILED_6_3
++                ? (att0.array_pitch_bytes ? att0.array_pitch_bytes : color_tiled[0].layer_size)
++                : (att0.array_pitch_bytes ? att0.array_pitch_bytes : (att0.stride_bytes * att0.height)));
++        const auto apitch0 = A6XX_RB_MRT_ARRAY_PITCH(0, .rb_mrt_array_pitch = arr_pitch0);
++        const auto base0 = pack_A6XX_RB_MRT_BASE(0, {.qword = pixel_va0});
++        const auto gmem0 = A6XX_RB_MRT_BASE_GMEM(0, .dword = 0);
++        const auto cflag_addr0 = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0, {.qword = flag_va0});
++        const auto cflag_pitch0 = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
++            0, .dword = ubwc0 ? color_ubwc[0].flag_pitch_reg_val : 0u);
++        const auto lrz_mrt0_fc = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = hw_fmt0);
++        const uint32_t arr_sz_fc = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
++        const auto cl_arr_fc = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz_fc);
++        const std::pair<uint32_t, uint32_t> fc_bunch[] = {
++            {cl_arr_fc.reg, static_cast<uint32_t>(cl_arr_fc.value)},
++            {win_tl_fc.reg, static_cast<uint32_t>(win_tl_fc.value)},
++            {win_br_fc.reg, static_cast<uint32_t>(win_br_fc.value)},
++            {info0.reg, static_cast<uint32_t>(info0.value)},
++            {pitch0.reg, static_cast<uint32_t>(pitch0.value)},
++            {apitch0.reg, static_cast<uint32_t>(apitch0.value)},
++            {base0.reg, static_cast<uint32_t>(base0.value & 0xFFFFFFFFu)},
++            {base0.reg + 1, static_cast<uint32_t>((base0.value >> 32) & 0xFFFFFFFFu)},
++            {gmem0.reg, static_cast<uint32_t>(gmem0.value)},
++            {cflag_addr0.reg, static_cast<uint32_t>(cflag_addr0.value & 0xFFFFFFFFu)},
++            {cflag_addr0.reg + 1, static_cast<uint32_t>((cflag_addr0.value >> 32) & 0xFFFFFFFFu)},
++            {cflag_pitch0.reg, static_cast<uint32_t>(cflag_pitch0.value)},
++            {lrz_mrt0_fc.reg, static_cast<uint32_t>(lrz_mrt0_fc.value)},
++        };
++        NmEmitStatus fst = writer.emit_context_reg_bunch(fc_bunch, sizeof(fc_bunch) / sizeof(fc_bunch[0]));
++        if (fst != NM_EMIT_OK) return fst;
++        return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
++    }
++    writer.invalidate_sysmem_fast_chain();
+     const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+     const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(
+         A7XX, .x = pl.render_width - 1, .y = pl.render_height - 1);
+@@ -1459,10 +1545,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     };
+ 
+     // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero inactive/sparse MRTs (#225.2).
++    const uint8_t prev_mrt_dirty_mask = writer.sysmem_mrt_dirty_mask();
++    uint8_t active_mrt_mask = 0u;
+     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
+     for (uint32_t i = 0; i < 8u; ++i) {
+         const bool active = (i < pl.color_count && pl.colors[i].pixel_format != NM_FMT_NONE);
+         if (active) {
++            active_mrt_mask |= static_cast<uint8_t>(1u << i);
+             const auto &att = pl.colors[i];
+             enum a3xx_color_swap sw{};
+             enum a6xx_2d_ifmt ifmt{};
+@@ -1499,7 +1588,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
+             bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
+             bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
+-        } else {
++        } else if (mrt_skip_disabled() || (prev_mrt_dirty_mask & (1u << i)) != 0u) {
+             const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
+             const auto pitch = A6XX_RB_MRT_PITCH(i, .dword = 0u);
+             const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .dword = 0u);
+@@ -1524,6 +1613,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     st = writer.emit_context_reg_bunch(bunch);
+     if (st != NM_EMIT_OK) return st;
+ 
++    if (!mrt_skip_disabled()) {
++        writer.set_sysmem_mrt_dirty_mask(active_mrt_mask);
++    }
++    if (sysmem_fast_chain_state_ok && (writer.sysmem_mrt_dirty_mask() == 1u)) {
++        writer.set_sysmem_fast_chain(true, static_cast<uint32_t>(gras_sc.value));
++    }
++
+     // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
+     // so zero depth/stencil/blend-color/depth-bias/cull/winding/clip/viewport/prefetch/restart
+     // state can ever leak from a preceding pass in the same command buffer.
+@@ -1537,9 +1633,15 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
+     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const uint32_t skip_ib2_off = 0u;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+-    if (st != NM_EMIT_OK) return st;
++    static const bool sDisableFastSysmemEnd = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_FAST_SYSMEM_END");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (sDisableFastSysmemEnd || !writer.sysmem_fast_chain() || sysmem_fast_chain_disabled()) {
++        const uint32_t skip_ib2_off = 0u;
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     const uint32_t dis_ds[3] = {
+         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+@@ -2189,7 +2291,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
          .frag_writes_sampmask = valid_regid(fs_smask_regid),
          .frag_writes_stencilref = valid_regid(stencilref_regid),
      );
@@ -1260,7 +1540,7 @@ index ede2ab8..2dc4230 100644
      const bool force_late_z =
          (link_ext && (link_ext->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u) ||
          valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid) ||
-@@ -3568,7 +3568,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+@@ -3568,7 +3670,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
      // Dynamic DEPTH_PLANE_CNTL (exact Mesa tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:8327-8410):
      // Upgrade discard/kill / alpha-to-coverage draws from A6XX_LATE_Z to A6XX_EARLY_Z_LATE_Z on A7XX
      // when legal so both Early-LRZ and Early-Z reject occluded fragments while depth/stencil still write late.
@@ -1473,7 +1753,7 @@ index 08f33af..42f3c33 100644
      test_mobile_etc2_and_astc_descriptors_and_blits();
      // Separate distinct depth (UBWC4 D32F) + separate stencil (TILE6_3 S8) in BOTH GMEM and SYSMEM.
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 0e6c1cf..d69af78 100644
+index 0e6c1cf..40d9196 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -42,6 +42,7 @@
@@ -2556,6 +2836,15 @@ index 0e6c1cf..d69af78 100644
  
      auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
          v.push_back((uint8_t)(x & 0xFFu));
+@@ -13290,7 +13632,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+                         nm_v2_resource_set_sample_count(dev, info.token_id, sampleCount);
+                     }
+                     if (_layout == NM_LAYOUT_UBWC_4) {
+-                        // Preserve UBWC 4.0 0xFF flag-plane initialization (NEVER memset(0) over UBWC flags!).
++                        // Preserve UBWC 4.0 0x1F flag-plane initialization (NEVER memset(0) over UBWC flags!).
+                         rc = nm_v2_resource_reset_ubwc_flags(dev, info.token_id, info.token_generation,
+                                                              info.token_kind, info.token_flags,
+                                                              w, h, fmt, sampleCount, bpr);
 @@ -15078,8 +15420,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
      // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
      // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
@@ -3332,6 +3621,15 @@ index 0e6c1cf..d69af78 100644
          }
      }
      // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
+@@ -21996,7 +22907,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
+-    NMV2DeviceState *st = nm_v2_state(_device);
++    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
+     uint64_t submittedFence = 0;
+     uint64_t lastAsyncSegFence = 0;
+     int32_t commitRc = NM_V2_OK;
 @@ -22798,13 +23709,40 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
              return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
@@ -3475,6 +3773,24 @@ index 0e6c1cf..d69af78 100644
              // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
              // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
              // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+@@ -32639,7 +33611,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                        sampleCount:(uint32_t)sampleCount
+                            outInfo:&info
+                           outEpoch:&poolEpoch]) {
+-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
++            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0x1F so recycled
+             // textures start clean transparent black with zero ghosting trails.
+             if (info.cpu_ptr) {
+                 const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
+@@ -32647,7 +33619,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                     : ubwc.total_bo_bytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+             }
+-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
++            // #910 invariant: Re-init UBWC 4.0 flag plane to 0x1F before reusing a pooled UBWC BO!
+             if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,
 @@ -34024,6 +34996,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          q->_gpuPriority = 2; // Normal client apps default to Ring 1
          q->_bgPriority = 3;
@@ -3596,8 +3912,37 @@ index 0e6c1cf..d69af78 100644
      return NO;
  #endif
  }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 242ac6a..bfab713 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -774,7 +774,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full_ext2_sds(NmV2CommandBatch *batch,
+                                                        uint64_t sds_bo_id, uint32_t sds_bo_gen,
+                                                        uint16_t sds_bo_kind, uint16_t sds_bo_flags);
+ 
+-/* nm04a: Re-init UBWC 4.0 flag plane (0xFF uncompressed) on pooled UBWC texture reuse. */
++/* nm04a: Re-init UBWC 4.0 flag plane (0x1F uncompressed) on pooled UBWC texture reuse. */
+ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
+                                         uint64_t token_id, uint32_t token_gen,
+                                         uint16_t token_kind, uint16_t token_flags,
+diff --git a/objc/NativeAdrenoMetalV2/UkeFramePacing.h b/objc/NativeAdrenoMetalV2/UkeFramePacing.h
+index 0b901f3..5c0608e 100644
+--- a/objc/NativeAdrenoMetalV2/UkeFramePacing.h
++++ b/objc/NativeAdrenoMetalV2/UkeFramePacing.h
+@@ -16,8 +16,9 @@ inline double nextWakeup(double grid, double now, double began, double refresh)
+         !std::isfinite(refresh) || grid <= 0 || began <= 0 || refresh <= 0 ||
+         now < began || now - began > 1.0) return grid;
+     const double due = began + refresh - 0.0005;
+-    const double ahead = began + 1.25 * refresh + 0.001;
+     if (now < due) return due < grid ? due : grid;
+-    return now > ahead ? now : ahead;
++    // Already >= refresh - 0.5 ms since began: wake immediately if the grid is still ahead
++    // instead of sleeping an extra 2.8-3.5 ms past the next 120 Hz VSync (sawtooth stutter).
++    return now < grid ? now : grid;
+ }
+ } // namespace uke_frame_pacing
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index fb35fc7..6f27696 100644
+index fb35fc7..11ae7fe 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -25,6 +25,7 @@
@@ -3762,6 +4107,15 @@ index fb35fc7..6f27696 100644
  #endif
  
  
+@@ -2530,7 +2678,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     [dShared replaceRegion:MTLRegionMake2D(20, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:16 * 4];
+     [dShared replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:4];
+ 
+-    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0xFF flags.
++    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0x1F flags.
+     {
+         MTLTextureDescriptor *uDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:64 height:64 mipmapped:NO];
 @@ -3418,6 +3566,247 @@ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
      printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
  }
@@ -4026,10 +4380,156 @@ index fb35fc7..6f27696 100644
          NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
          NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
          NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
+diff --git a/objc/tests/uke_frame_pacing.cpp b/objc/tests/uke_frame_pacing.cpp
+index dba8dfe..bff68aa 100644
+--- a/objc/tests/uke_frame_pacing.cpp
++++ b/objc/tests/uke_frame_pacing.cpp
+@@ -15,7 +15,14 @@ int main() {
+     assert(nextWakeup(100.0167, 100.002, 100, hz) < 100.009);
+     assert(nextWakeup(100.006, 100.002, 100, hz) == 100.006);
+     assert(nextWakeup(100.025, 100.014, 100, hz) == 100.014);
++    // Just past due (now >= began + refresh - 0.5ms) with future grid: wake now, no +3.1ms overshoot.
++    assert(nextWakeup(100.0167, 100.0080, 100, hz) == 100.0080);
++    assert(nextWakeup(100.0167, 100.0090, 100, hz) == 100.0090);
++    // Grid already passed: return grid immediately without delaying past it.
++    assert(nextWakeup(100.0083, 100.0090, 100, hz) == 100.0083);
++    // Early finish (now < due): still pace to due < grid.
+     assert(nextWakeup(100.025, 100.014, 100.013, hz) > 100.020);
++    assert(nextWakeup(100.025, 100.014, 100.013, hz) < 100.0215);
+     assert(nextWakeup(102, 101.1, 100, hz) == 102);
+     assert(nextWakeup(101, 100, 0, hz) == 101);
+     assert(nextWakeup(101, 100, 100, std::numeric_limits<double>::quiet_NaN()) == 101);
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index c1ca04d..ca88ada 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -216,8 +216,8 @@ impl IovaAllocator {
+ 
+     fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
+         let page = u64::from(ADRENO740_PAGE_BYTES);
+-        let a = align.max(page);
+-        if size == 0 || !a.is_power_of_two() {
++        let min_align = align.max(page);
++        if size == 0 || !min_align.is_power_of_two() {
+             return Err(XnuAdrenoError::InvalidArgument("invalid IOVA alloc size/align"));
+         }
+         let aligned_size = size
+@@ -225,17 +225,45 @@ impl IovaAllocator {
+             .map(|v| (v / page) * page)
+             .ok_or(XnuAdrenoError::VaSpaceExhausted)?;
+ 
++        // Prefer 2 MiB / 64 KiB alignments for TLB coalescing, then gracefully fall back
++        // down to `min_align` (>= 4 KiB) under fragmentation before returning VaSpaceExhausted (PR #78).
++        const ALIGN_2M: u64 = 2 << 20;
++        const ALIGN_64K: u64 = 64 << 10;
++        let pref_align = if aligned_size >= ALIGN_2M {
++            min_align.max(ALIGN_2M)
++        } else if aligned_size >= ALIGN_64K {
++            min_align.max(ALIGN_64K)
++        } else {
++            min_align
++        };
++        let mut align_candidates = [0u64; 3];
++        let mut n_candidates = 0usize;
++        for cand in [pref_align, ALIGN_64K.max(min_align), min_align] {
++            if cand <= pref_align
++                && cand >= min_align
++                && !align_candidates[..n_candidates].contains(&cand)
++            {
++                align_candidates[n_candidates] = cand;
++                n_candidates += 1;
++            }
++        }
++
+         let mut chosen: Option<(u64, u64, u64)> = None;
+-        for (&start, &len) in &self.free_ranges {
+-            let end = start.saturating_add(len);
+-            let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
+-                continue;
+-            };
+-            let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
+-                continue;
+-            };
+-            if alloc_end <= end {
+-                chosen = Some((start, len, aligned_start));
++        for &a in &align_candidates[..n_candidates] {
++            for (&start, &len) in &self.free_ranges {
++                let end = start.saturating_add(len);
++                let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
++                    continue;
++                };
++                let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
++                    continue;
++                };
++                if alloc_end <= end {
++                    chosen = Some((start, len, aligned_start));
++                    break;
++                }
++            }
++            if chosen.is_some() {
+                 break;
+             }
+         }
+@@ -2835,7 +2863,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     ));
+                 }
+                 if let Some(u) = ubwc_layout {
+-                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
++                    // Initialize UBWC 4.0 flag plane to 0x1F (all uncompressed blocks) so even an
+                     // uncleared texture never decodes stale metadata garbage.
+                     let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                     if !ptr.is_null() && flag_len > 0 {
+@@ -4319,12 +4347,12 @@ mod tests {
+             .unwrap();
+         let first_flag = unsafe { *ptr };
+         let last_flag = unsafe { *ptr.add(4095) };
+-        assert_eq!(first_flag, 0xFF, "UBWC4 flag plane must reset to 0xFF uncompressed sentinel");
+-        assert_eq!(last_flag, 0xFF);
++        assert_eq!(first_flag, 0x1F, "UBWC4 flag plane must reset to 0x1F uncompressed sentinel");
++        assert_eq!(last_flag, 0x1F);
+         backend.free_bo(bo.token).unwrap();
+     }
+ 
+-    /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0xFF,
++    /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0x1F,
+     /// compressed pixel area zeroed), so the previous owner's compressed stream is never decoded as
+     /// raw pixels by the new owner.
+     #[test]
+@@ -4361,7 +4389,7 @@ mod tests {
+             .reset_ubwc_flag_plane(bo.token, 256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4)
+             .unwrap();
+         let bytes = unsafe { core::slice::from_raw_parts(ptr, total) };
+-        assert!(bytes[..flag_len].iter().all(|&b| b == 0xFF), "flag plane must be 0xFF");
++        assert!(bytes[..flag_len].iter().all(|&b| b == 0x1F), "flag plane must be 0x1F");
+         assert!(
+             bytes[flag_len..].iter().all(|&b| b == 0),
+             "compressed pixel area must be zeroed like a fresh owned BO"
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index e3b0ed3..4afac90 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -38,7 +38,7 @@ pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
+ pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
+ pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
+ pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
+-pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
++pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
+ 
+ /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 4cbac1c..0661141 100644
+index 4cbac1c..d15bfde 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1721,7 +1721,7 @@ fn resource_alloc_impl(
+         g.cache.mark_cpu_written(desc.token);
+     }
+     if layout == ImageLayout::Ubwc4 as u16 {
+-        // Backend initialized the 0xFF uncompressed UBWC flag plane via CPU view; mark dirty
++        // Backend initialized the 0x1F uncompressed UBWC flag plane via CPU view; mark dirty
+         // so non-coherent backends clean it before first GPU access.
+         g.cache.mark_cpu_written(desc.token);
+         g.telemetry.ubwc_alloc_count = g.telemetry.ubwc_alloc_count.saturating_add(1);
 @@ -8014,7 +8014,7 @@ fn batch_commit_impl(
                  let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
                      matches!(std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
@@ -4039,3 +4539,131 @@ index 4cbac1c..0661141 100644
                      let has_rp = prepared.telemetry.sysmem_pass_count > 0
                          || prepared.telemetry.gmem_pass_count > 0;
                      let need_vsc_alloc = match g.vsc_bo {
+@@ -8859,6 +8859,43 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+     })
+ }
+ 
++const DEFAULT_WAIT_SPIN_US: u64 = 45;
++const MAX_WAIT_SPIN_US: u64 = 500;
++
++#[allow(dead_code)]
++fn parse_wait_spin_budget_ns(env_val: Option<&str>) -> u64 {
++    let us = env_val
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(DEFAULT_WAIT_SPIN_US)
++        .min(MAX_WAIT_SPIN_US);
++    us.saturating_mul(1000)
++}
++
++#[allow(dead_code)]
++fn remaining_timeout_after_spin(timeout_ns: u64, elapsed_ns: u64) -> u64 {
++    if timeout_ns == 0 {
++        0
++    } else {
++        timeout_ns.saturating_sub(elapsed_ns).max(1)
++    }
++}
++
++#[allow(dead_code)]
++fn status_page_can_spin(flags: u32, submitted: u32, fence_u32: u32) -> bool {
++    (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
++        && (flags & backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE) != 0
++        && (submitted.wrapping_sub(fence_u32) as i32) >= 0
++}
++
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++fn wait_spin_budget_ns() -> u64 {
++    static SPIN_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *SPIN_NS.get_or_init(|| {
++        let val = std::env::var("NM_V2_WAIT_SPIN_US").ok();
++        parse_wait_spin_budget_ns(val.as_deref())
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_wait_fence(
+     dev: *mut NmV2Device,
+@@ -8887,12 +8924,14 @@ pub extern "C" fn nm_v2_wait_fence(
+             if let Some((connect, selector)) = d.wait_fence_handle {
+                 let mut hw_already_retired = false;
+                 let mut hw_retired_u64 = fence_value;
++                let mut kernel_timeout_ns = timeout_ns;
+                 if fence_value <= u32::MAX as u64 {
+                     if let Some(sp_ptr) = d.status_page_ptr {
++                        let f32v = fence_value as u32;
++                        let mut can_spin = false;
+                         if let Some((flags, submitted, global_retired, max_ring_retired)) =
+                             XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                         {
+-                            let f32v = fence_value as u32;
+                             if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+                                 && (submitted.wrapping_sub(f32v) as i32) >= 0
+                             {
+@@ -8904,6 +8943,43 @@ pub extern "C" fn nm_v2_wait_fence(
+                                     && (max_ring_retired.wrapping_sub(f32v) as i32) < 0
+                                 {
+                                     return NM_V2_ERR_TIMEOUT;
++                                } else if timeout_ns > 0 && status_page_can_spin(flags, submitted, f32v) {
++                                    can_spin = true;
++                                }
++                            }
++                        }
++                        if !hw_already_retired && can_spin {
++                            let spin_ns = wait_spin_budget_ns().min(timeout_ns);
++                            if spin_ns > 0 {
++                                let spin_limit = std::time::Duration::from_nanos(spin_ns);
++                                let t0 = std::time::Instant::now();
++                                let mut iters: u32 = 0;
++                                loop {
++                                    if let Some((flags, submitted, global_retired, _)) =
++                                        XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
++                                    {
++                                        if !status_page_can_spin(flags, submitted, f32v) {
++                                            break;
++                                        }
++                                        if (global_retired.wrapping_sub(f32v) as i32) >= 0 {
++                                            hw_already_retired = true;
++                                            hw_retired_u64 = u64::from(global_retired).max(fence_value);
++                                            break;
++                                        }
++                                    } else {
++                                        break;
++                                    }
++                                    iters = iters.wrapping_add(1);
++                                    if (iters & 7) == 0 && t0.elapsed() >= spin_limit {
++                                        break;
++                                    }
++                                    core::hint::spin_loop();
++                                }
++                                if !hw_already_retired && timeout_ns > 0 {
++                                    let elapsed_ns =
++                                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
++                                    kernel_timeout_ns =
++                                        remaining_timeout_after_spin(timeout_ns, elapsed_ns);
+                                 }
+                             }
+                         }
+@@ -8914,7 +8990,7 @@ pub extern "C" fn nm_v2_wait_fence(
+                         connect,
+                         selector,
+                         fence_value,
+-                        timeout_ns,
++                        kernel_timeout_ns,
+                     ) {
+                         Ok(()) => {
+                             if let Some(sp_ptr) = d.status_page_ptr {
+@@ -10220,12 +10296,12 @@ mod tests {
+             NM_V2_OK
+         );
+         assert!(rt_ubwc.token_id != 0 && (rt_ubwc.gpu_va & 4095) == 0);
+-        // Verify backend initialized UBWC flag plane to 0xFF (all uncompressed blocks)
++        // Verify backend initialized UBWC flag plane to 0x1F (all uncompressed blocks)
+         assert!(!rt_ubwc.cpu_ptr.is_null());
+         let flag_slice = unsafe {
+             core::slice::from_raw_parts(rt_ubwc.cpu_ptr.cast::<u8>(), ubwc_c.flag_total_bytes as usize)
+         };
+-        assert!(flag_slice.iter().all(|&b| b == 0xFF));
++        assert!(flag_slice.iter().all(|&b| b == 0x1F));
+ 
+         // Verify capability flags: UBWC_APPROVED_BY_BACKEND + GMEM_APPROVED_BY_BACKEND, NOT SCANOUT_COMPATIBLE
+         {
