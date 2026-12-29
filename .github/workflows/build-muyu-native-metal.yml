@@ -74,6 +74,7 @@ jobs:
         with:
           path: |
             UniXNU/build/native-metal-mesa-ios27-production
+            UniXNU/build/native-metal-mesa-ios27-production.cross
             UniXNU/.cache/native-metal-mesa-*
           key: muyu-native-metal-mesa-v1-${{ hashFiles('UniXNU/drivers/NativeMetal/manifests/mesa_pin.json') }}
 
@@ -178,6 +179,33 @@ jobs:
                   mm.write_text('#import <Foundation/Foundation.h>\ntypedef NSUInteger MTLForwardProgressUsage;\n' + src)
                   print('Injected MTLForwardProgressUsage compatibility typedef for Xcode 26.6 SDK')
           PY
+          # Restore missing Mesa .cross file when actions/cache restored build/native-metal-mesa-ios27-production without it.
+          python3 - "$LINK_SDK" <<'PY'
+          import os, pathlib, subprocess, sys
+          mesa_build = pathlib.Path('build/native-metal-mesa-ios27-production')
+          ninja_file = mesa_build / 'build.ninja'
+          cross = mesa_build.with_suffix('.cross')
+          if ninja_file.is_file() and not cross.is_file():
+              sdk = sys.argv[1]
+              clang, clangxx, ar, strip = (
+                  subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', t], text=True).strip()
+                  for t in ('clang', 'clang++', 'ar', 'strip')
+              )
+              flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fstack-protector-strong']
+              cross.write_text(
+                  f"[binaries]\nc = {clang!r}\ncpp = {clangxx!r}\nobjc = {clang!r}\n"
+                  f"ar = {ar!r}\nstrip = {strip!r}\npkg-config = '/usr/bin/false'\n"
+                  "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+                  "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
+                  f"c_args = {[*flags, '-D_DARWIN_C_SOURCE']!r}\ncpp_args = {flags!r}\nobjc_args = {flags!r}\n"
+                  + ''.join(f"{lang}_link_args = {[*flags, '-Wl,-fixup_chains']!r}\n"
+                            for lang in ('c', 'cpp', 'objc'))
+              )
+              st = ninja_file.stat()
+              os.utime(cross, (st.st_atime, st.st_mtime))
+              print('Restored missing', cross, 'with build.ninja mtime')
+          PY
+
           python3 scripts/build-native-metal-ios27.py \
             --header-sdk "$SDK" \
             --link-sdk "$LINK_SDK" \
