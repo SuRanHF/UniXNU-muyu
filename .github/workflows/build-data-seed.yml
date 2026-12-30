@@ -1,17 +1,16 @@
 name: build-uke-data-seed
 
-# Build the macOS 27.3 (26C5035r) APFS Data seed for Xiaomi Pad 7 (uke) sized to
-# 192 GiB so it fits cleanly inside uke's 225.02 GiB userdata partition alongside
-# the ~16.4 GiB macOS root image and 1 GiB log reserve (192 + 16.4 + 1 = 209.4 GiB
-# < 225.02 GiB; the upstream sheng 210 GiB seed overlapped uke's root image).
-# Uses CONFIG_XNU_OWNER_DATA_VOLUME_UUID so the resulting data.dbr drops straight
-# into existing kernels without a kernel rebuild.
+# Build the macOS 27.3 (26C5035r) APFS Data seed for Xiaomi Pad 7 Pro (muyu).
+# data_gib defaults to 64 GiB and sizes only the logical APFS container.
+# This job cannot check the target partition. Match the kernel's Data size
+# and volume UUID, allowing for root, boot, metadata and reserved space in
+# the target layout before choosing a size.
 
 on:
   workflow_dispatch:
     inputs:
       data_gib:
-        description: "Logical APFS container size in GiB (64 fits USB SSD or dual-boot partition)"
+        description: "Logical APFS Data size in GiB (match the kernel and check the target layout)"
         required: false
         default: "64"
       volume_uuid:
